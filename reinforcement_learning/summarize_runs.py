@@ -5,6 +5,8 @@
     python summarize_runs.py runs --balance-mode all --streak 3 --out summary.csv
     python summarize_runs.py --balance-mode last --last-n 10   # final performance
     python summarize_runs.py --balance-mode last --latex       # paste into LaTeX (booktabs)
+    python summarize_runs.py --timing                          # add jitter / delay columns
+    python summarize_runs.py SIM-Real_saved_runs --group --latex  # mean ± std per mode
 
 Reads what finetune_async.py writes into each run folder (no rig needed):
 
@@ -164,13 +166,24 @@ def summarize(run: Path, args) -> dict:
 COLUMNS = [
     ("inference", "inference", "s"), ("episodes", "eps", "d"),
     ("converged_ep", "conv ep", ".0f"), ("converged_min", "conv min", ".1f"),
-    ("jitter_pct", "jitter %", ".2f"), ("jitter_nom_pct", "jit nom %", ".3f"),
-    ("jitter_ms", "jitter ms", ".3f"), ("delay_ms", "delay ms", ".3f"),
-    ("outliers", "outliers", "d"),
     ("train_calls_per_ep", "calls/ep", ".1f"), ("grad_steps_per_ep", "grads/ep", ".1f"),
     ("balanced_pct", "balanced %", ".0f"), ("upright_pct", "upright %", ".1f"),
     ("time_to_balance_s", "t bal s", ".2f"),
 ]
+# loop-timing columns: only with --timing (inserted after the convergence columns)
+TIMING_COLUMNS = [
+    ("jitter_pct", "jitter %", ".2f"), ("jitter_nom_pct", "jit nom %", ".3f"),
+    ("jitter_ms", "jitter ms", ".3f"), ("delay_ms", "delay ms", ".3f"),
+    ("outliers", "outliers", "d"),
+]
+TIMING_KEYS = {"jitter_pct", "jitter_nom_pct", "jitter_ms", "delay_ms", "compute_us",
+               "n_actions", "outliers", "off_nominal_pct"}
+# column / row order of the inference modes (others follow alphabetically)
+INFERENCE_ORDER = {"cpu": 0, "baremetal": 1, "pl": 2}
+
+
+def columns(timing: bool) -> list[tuple[str, str, str]]:
+    return COLUMNS[:4] + TIMING_COLUMNS + COLUMNS[4:] if timing else COLUMNS
 
 
 def cell(row: dict, key: str, spec: str) -> str:
@@ -180,9 +193,10 @@ def cell(row: dict, key: str, spec: str) -> str:
     return format(v, spec)
 
 
-def print_table(rows: list[dict], markdown: bool) -> None:
-    head = ["run"] + [h for _, h, _ in COLUMNS]
-    body = [[r["run"]] + [cell(r, k, s) for k, _, s in COLUMNS] for r in rows]
+def print_table(rows: list[dict], markdown: bool, timing: bool = False) -> None:
+    cols = columns(timing)
+    head = ["run"] + [h for _, h, _ in cols]
+    body = [[r["run"]] + [cell(r, k, s) for k, _, s in cols] for r in rows]
     if markdown:
         print("| " + " | ".join(head) + " |")
         print("|" + "|".join("---" for _ in head) + "|")
@@ -216,6 +230,130 @@ LATEX_ROWS = [
 ]
 
 
+META_KEYS = {"run", "inference", "n_runs", "runs"}
+
+
+def aggregate(rows: list[dict]) -> list[dict]:
+    """One row per inference mode: every numeric key becomes (mean, std, n_finite, n).
+
+    std is the sample std (ddof=1) across runs; NaN values (e.g. a run that never
+    converged) are left out of mean/std and show up as n_finite < n.
+    """
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        groups.setdefault(r["inference"], []).append(r)
+    out = []
+    for mode, rs in groups.items():
+        g = {"inference": mode, "run": INFERENCE_LABELS.get(mode, mode),
+             "n_runs": len(rs), "runs": [r["run"] for r in rs]}
+        for k in rs[0]:
+            if k in META_KEYS:
+                continue
+            a = np.array([_num(r.get(k)) for r in rs], dtype=float)
+            f = a[np.isfinite(a)]
+            g[k] = (float(f.mean()) if f.size else math.nan,
+                    float(f.std(ddof=1)) if f.size > 1 else math.nan,
+                    int(f.size), int(a.size))
+        out.append(g)
+    return out
+
+
+def _pm() -> str:
+    """± if the console can print it (cp1252 consoles garble it), else +/-."""
+    try:
+        "±".encode(sys.stdout.encoding or "ascii")
+        return "±"
+    except (UnicodeEncodeError, LookupError):
+        return "+/-"
+
+
+def agg_cell(row: dict, key: str, spec: str, pm: str | None = None, latex: bool = False) -> str:
+    pm = pm or _pm()
+    v = row.get(key)
+    if v is None:
+        return "-"
+    mean, std, nf, n = v
+    if not math.isfinite(mean):
+        return "-"
+    spec = ".1f" if spec == "d" else spec
+    txt = format(mean, spec)
+    if math.isfinite(std):
+        txt += f" {pm} {format(std, spec)}"
+    if latex:
+        txt = f"${txt}$"
+    if nf < n:                                  # e.g. only 2 of 3 runs converged
+        txt += f" ({nf}/{n})"
+    return txt
+
+
+def print_grouped_table(groups: list[dict], markdown: bool, timing: bool = False) -> None:
+    cols = [c for c in columns(timing) if c[0] != "inference"]
+    head = ["inference", "runs"] + [h for _, h, _ in cols]
+    body = [[g["run"], str(g["n_runs"])] + [agg_cell(g, k, s) for k, _, s in cols]
+            for g in groups]
+    if markdown:
+        print("| " + " | ".join(head) + " |")
+        print("|" + "|".join("---" for _ in head) + "|")
+        for b in body:
+            print("| " + " | ".join(b) + " |")
+        return
+    widths = [max(len(x[i]) for x in [head] + body) for i in range(len(head))]
+    print("  ".join(h.ljust(w) if i == 0 else h.rjust(w) for i, (h, w) in enumerate(zip(head, widths))))
+    print("  ".join("-" * w for w in widths))
+    for b in body:
+        print("  ".join(v.ljust(w) if i == 0 else v.rjust(w) for i, (v, w) in enumerate(zip(b, widths))))
+
+
+def _caption_bits(args) -> tuple[str, str]:
+    if args.balance_mode == "last":
+        bal = f"the last {args.last_n} episodes"
+    elif args.balance_mode == "first":
+        bal = f"the first {args.first_n} episodes"
+    elif args.balance_mode == "all":
+        bal = "all episodes"
+    else:
+        bal = f"the {args.balance_mode} episodes"
+    conv = f"{args.converge_mode} episode" + (f", {args.streak} in a row" if args.streak > 1 else "")
+    return conv, bal
+
+
+def print_grouped_latex(groups: list[dict], args) -> None:
+    """booktabs table, one column per inference mode, cells mean $\\pm$ std over runs."""
+    if args.timing:
+        for g in groups:
+            # off-nominal share from the per-run means of outliers / n_actions
+            o, n = g.get("outliers"), g.get("n_actions")
+            if o and n and n[0]:
+                g["off_nominal_pct"] = (100.0 * o[0] / n[0], math.nan, o[2], o[3])
+    heads = [rf"{g['run']} ($n={g['n_runs']}$)" for g in groups]
+    conv, bal = _caption_bits(args)
+    timing_txt = (rf"; nominal periods within {NOMINAL_TOL_MS:g}\,ms of the control period"
+                  if args.timing else "")
+    print(r"\begin{table}[htbp]")
+    print(r"  \centering")
+    print(r"  \caption{Fine-tuning on the rig per inference mode, mean $\pm$ sample "
+          r"standard deviation over $n$ runs. Convergence: first held " + conv
+          + r"; balance over " + bal + timing_txt
+          + r". $(k/n)$: only $k$ of $n$ runs reached the value.}")
+    print(r"  \label{tab:inference_comparison}")
+    print(r"  \begin{tabular}{l" + "c" * len(groups) + "}")
+    print(r"    \toprule")
+    print("    & " + " & ".join(heads) + r" \\")
+    group = None
+    for gname, label, key, spec in LATEX_ROWS:
+        if gname == "Loop timing" and not args.timing:
+            continue
+        if gname != group:
+            print(r"    \midrule")
+            print(rf"    \multicolumn{{{len(groups) + 1}}}{{l}}{{\textit{{{gname}}}}} \\")
+            group = gname
+        cells = [agg_cell(g, key, spec, pm=r"\pm", latex=True) for g in groups]
+        print(f"    {label} & " + " & ".join("--" if c == "-" else c for c in cells) + r" \\")
+    print(r"    \bottomrule")
+    print(r"  \end{tabular}")
+    print(r"\end{table}")
+
+
 def print_latex(rows: list[dict], args) -> None:
     """booktabs table, one column per run (labelled by inference mode when unique)."""
     for r in rows:
@@ -230,6 +368,8 @@ def print_latex(rows: list[dict], args) -> None:
         bal = f"last {args.last_n} episodes"
     elif args.balance_mode == "first":
         bal = f"first {args.first_n} episodes"
+    elif args.balance_mode == "all":
+        bal = "all episodes"
     else:
         bal = f"{args.balance_mode} episodes"
     conv = f"{args.converge_mode} episode" + (f", {args.streak} in a row" if args.streak > 1 else "")
@@ -238,15 +378,20 @@ def print_latex(rows: list[dict], args) -> None:
 
     print(r"\begin{table}[htbp]")
     print(r"  \centering")
+    timing_txt = (rf"; nominal periods within {NOMINAL_TOL_MS:g}\,ms of the control period"
+                  if args.timing else "")
     print(r"  \caption{Fine-tuning on the rig per inference mode (" + eps_txt
-          + r"). Convergence: first held " + conv + r"; balance over the " + bal
-          + rf"; nominal periods within {NOMINAL_TOL_MS:g}\,ms of the control period.}}")
+          + r"). Convergence: first held " + conv + r"; balance over "
+          + ("" if args.balance_mode == "all" else "the ") + bal
+          + timing_txt + r".}")
     print(r"  \label{tab:inference_comparison}")
     print(r"  \begin{tabular}{l" + "r" * len(rows) + "}")
     print(r"    \toprule")
     print("    & " + " & ".join(heads) + r" \\")
     group = None
     for g, label, key, spec in LATEX_ROWS:
+        if g == "Loop timing" and not args.timing:
+            continue
         if g != group:
             print(r"    \midrule")
             print(rf"    \multicolumn{{{len(rows) + 1}}}{{l}}{{\textit{{{g}}}}} \\")
@@ -279,6 +424,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--markdown", action="store_true", help="print a Markdown table")
     p.add_argument("--latex", action="store_true",
                    help="print a LaTeX (booktabs) table, one column per run")
+    p.add_argument("--timing", action="store_true",
+                   help="also show the loop-timing metrics (jitter, delay, outliers)")
+    p.add_argument("--group", action="store_true",
+                   help="combine all runs per inference mode into one CPU / Bare metal / "
+                        "PL column: mean ± sample std over the runs")
     p.add_argument("--out", type=Path, default=None, help="also write .csv or .json")
     args = p.parse_args(argv)
 
@@ -287,15 +437,51 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: no run folders (with metrics.csv) found", file=sys.stderr)
         return 2
     rows = [summarize(r, args) for r in runs]
+    # CPU, bare metal, PL (then anything else), each mode by run name
+    rows.sort(key=lambda r: (INFERENCE_ORDER.get(r["inference"], len(INFERENCE_ORDER)),
+                             r["inference"], r["run"]))
+    if not args.timing:
+        rows = [{k: v for k, v in r.items() if k not in TIMING_KEYS} for r in rows]
     which = {"last": f"the last {args.last_n}",
              "first": f"the first {args.first_n}"}.get(args.balance_mode, args.balance_mode)
+    if args.group:
+        groups = aggregate(rows)
+        if args.latex:
+            print_grouped_latex(groups, args)
+        else:
+            print(f"convergence: first {args.streak} held {args.converge_mode} episode(s); "
+                  f"balance stats over {which} episodes; mean {_pm()} sample std over runs, "
+                  "(k/n) = only k of n runs have a value\n")
+            for g in groups:
+                print(f"  {g['run']:<10} {', '.join(g['runs'])}")
+            print()
+            print_grouped_table(groups, args.markdown, args.timing)
+        if args.out:
+            flat = []
+            for g in groups:
+                d = {"inference": g["inference"], "n_runs": g["n_runs"],
+                     "runs": ";".join(g["runs"])}
+                for k, v in g.items():
+                    if k not in META_KEYS:
+                        d[k + "_mean"], d[k + "_std"], d[k + "_n"] = v[0], v[1], v[2]
+                flat.append(d)
+            if args.out.suffix == ".json":
+                args.out.write_text(json.dumps(flat, indent=2, default=float))
+            else:
+                with open(args.out, "w", newline="") as f:
+                    w = csv.DictWriter(f, fieldnames=list(flat[0]))
+                    w.writeheader()
+                    w.writerows(flat)
+            print(f"\ntable -> {args.out}")
+        return 0
     if args.latex:
         print_latex(rows, args)
     else:
         print(f"convergence: first {args.streak} held {args.converge_mode} episode(s); "
-              f"balance stats over {which} episodes; jitter nom = periods within "
-              f"{NOMINAL_TOL_MS:g} ms of nominal\n")
-        print_table(rows, args.markdown)
+              f"balance stats over {which} episodes"
+              + (f"; jitter nom = periods within {NOMINAL_TOL_MS:g} ms of nominal"
+                 if args.timing else "") + "\n")
+        print_table(rows, args.markdown, args.timing)
     if args.out:
         if args.out.suffix == ".json":
             args.out.write_text(json.dumps(rows, indent=2, default=float))
