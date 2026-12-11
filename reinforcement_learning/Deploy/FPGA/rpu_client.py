@@ -607,7 +607,11 @@ def actor_to_rpu_params(actor, fixed_frac: int = 0) -> np.ndarray:
     import torch as th
     from Deploy.FPGA.weight_loader import actor_float_params
     acts = [m for m in actor.latent_pi if not isinstance(m, th.nn.Linear)]
-    if any(not isinstance(m, th.nn.ReLU) for m in acts):
+    # QAT actors wrap each ReLU in Training.qat.QActivation(act=ReLU, q=ActQuant);
+    # the fake-quant is the PL's int16 layer-output rounding, which the firmware
+    # reproduces with C_FIXED_FRAC.
+    inner = [getattr(m, "act", m) for m in acts]
+    if any(not isinstance(m, th.nn.ReLU) for m in inner):
         raise ValueError(f"R5 firmware implements ReLU only, actor has {acts}")
     W1, b1, W2, b2, W3, b3 = actor_float_params(actor, log_std=True)
     flat = np.concatenate([W1.ravel(), b1, W2.ravel(), b2, W3.ravel(), b3])
