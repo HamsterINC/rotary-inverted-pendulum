@@ -636,6 +636,15 @@ def main(argv: list[str] | None = None) -> int:
                         "(deployment bitstream, FPGA_deploy_env), 'baremetal' = "
                         "C control loop on the Cortex-R5F over the low-level "
                         "bitstream (FPGA_rpu_env); Linux only learns")
+    p.add_argument("--numerics", choices=("float", "pl"), default=None,
+                   help="[cpu, baremetal] 'float' = float32 actor (default, except for a train_sac_qat --pl-numerics checkpoint); 'pl' = "
+                        "the PL's 16-bit fixed-point network run bit-exactly "
+                        "(cpu: Deploy/FPGA/pl_emulator.py, baremetal: policy_core.c "
+                        "mlp_forward_q / sac_action_q, firmware v4): Q6.9 weights, "
+                        "inputs and activations, 32-bit accumulator, the PL's "
+                        "exp/tanh tables, Q.9 action grid. So all three modes can "
+                        "run the same numerics. Run labels: cpu_q, baremetal_q. "
+                        "--inference pl always runs 'pl'.")
     p.add_argument("--weight-sync", choices=("continuous", "episode"),
                    default="continuous",
                    help="'continuous' = weights also updated during the episode "
@@ -828,6 +837,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     use_pl = args.inference == "pl"
     use_rpu = args.inference == "baremetal"
+    if use_pl and args.numerics == "float":
+        print("ERROR: --inference pl always runs the PL's fixed point; --numerics float "
+              "is for cpu / baremetal", file=sys.stderr)
+        return 2
     if args.no_learn:
         # Every episode = deterministic eval with fixed weights, nothing
         # buffered, learner idle the whole time.
@@ -867,7 +880,23 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  config:        {cfg_path.name if cfg_path else 'MISSING'}")
     print(f"  sim buffer:    {sim_buffer_path.name if sim_buffer_path else 'none'}")
     print(f"  real buffer:   {real_buffer_path.name if real_buffer_path else 'none (starting empty)'}")
-    print(f"Inference: {args.inference}, policy sync: {weight_sync}")
+
+    # ---- Numerics. A checkpoint QAT-trained for the PL (train_sac_qat
+    # --pl-numerics) defaults to the PL's fixed point on cpu / baremetal too:
+    # that is the network it was trained to be. ----
+    qat_cfg = ((cfg or {}).get("quant") or {}).get("qat")
+    pl_qat = bool(qat_cfg and qat_cfg.get("fixed_frac"))
+    if qat_cfg:
+        print(f"  QAT checkpoint: {qat_cfg}  (fine-tuning keeps the quantized actor)")
+    numerics = "pl" if use_pl else (args.numerics or ("pl" if pl_qat else "float"))
+    if pl_qat and not use_pl and args.numerics is None:
+        print("  numerics: pl (PL-QAT checkpoint; pass --numerics float to override)")
+    fixed_q = numerics == "pl" and not use_pl      # cpu / baremetal emulating the PL
+    cpu_q = fixed_q and args.inference == "cpu"
+    # Name of the mode in run folders, source.json, step_timing.csv and the
+    # summary tables (compare_jitter.py / summarize_runs.py group by it).
+    inference_label = f"{args.inference}_q" if fixed_q else args.inference
+    print(f"Inference: {inference_label}, policy sync: {weight_sync}")
     if cfg_path is None:
         print("WARNING: no config.json in the run folder; using "
               "train_sac.py defaults (net_arch 256,256, 50 Hz, 150 rad/s², "
@@ -877,7 +906,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # ---- Output run folder ----
     run_name = (args.run_name or
-                f"{'run' if args.no_learn else 'async'}_{args.inference}_{source.name}_"
+                f"{'run' if args.no_learn else 'async'}_{inference_label}_{source.name}_"
                 f"{time.strftime('%Y-%m-%d_%H%M')}")
     run_dir = (RUNS_ROOT / run_name).resolve()
     if run_dir == source:
@@ -953,6 +982,9 @@ def main(argv: list[str] | None = None) -> int:
                              rpu_host_timeout_ms=args.rpu_host_timeout_ms,
                              dt_jitter_frac=args.dt_jitter_frac)
         env = RpuRotaryInvertedPendulumEnv.from_config(cfg, **env_overrides)
+        if fixed_q:
+            from Deploy.FPGA.weight_loader import FRAC_W
+            env.obs_frac_bits = FRAC_W      # R5 runs C_FIXED_FRAC = 9 (configure_policy)
         env._ensure_open()  # overlay + R5 handshake in the main thread
     else:
         from Deploy.FPGA.FPGA_env import RealRotaryInvertedPendulumEnv
@@ -963,6 +995,9 @@ def main(argv: list[str] | None = None) -> int:
                   "FPGA sample at this rate, so the sample-synced loop runs strict "
                   "timing (use --no-sample-sync for sub-sample dt jitter)")
         env = RealRotaryInvertedPendulumEnv.from_config(cfg, **env_overrides)
+        if cpu_q:
+            from Deploy.FPGA.weight_loader import FRAC_W
+            env.obs_frac_bits = FRAC_W      # PL input grid for the policy AND the buffer
         env._ensure_open()  # open the overlay here (PYNQ wants the main thread), not in the rig thread
     print(f"Control: {control_freq:g} Hz, max accel {max_accel:g} rad/s²")
 
@@ -975,7 +1010,8 @@ def main(argv: list[str] | None = None) -> int:
                    "checkpoint": policy_path.name,
                    "sim_buffer": sim_buffer_path.name if sim_buffer_path else None,
                    "real_buffer": real_buffer_path.name if real_buffer_path else None,
-                   "inference": args.inference,
+                   "inference": inference_label,
+                   "numerics": numerics,
                    "no_learn": bool(args.no_learn),
                    "weight_sync": weight_sync,
                    "pl_upload_interval_s": (args.pl_upload_interval_s
@@ -1081,7 +1117,7 @@ def main(argv: list[str] | None = None) -> int:
     model._logger = configure_logger(
         verbose=1,
         tensorboard_log=str(run_dir / "tb"),
-        tb_log_name=f"async_{args.inference}",
+        tb_log_name=f"async_{inference_label}",
         reset_num_timesteps=True,
     )
 
@@ -1114,10 +1150,16 @@ def main(argv: list[str] | None = None) -> int:
                                kwargs=dict(n_episodes=args.episodes,
                                            min_upload_interval_s=0.0))
 
+        rpu_frac = env.obs_frac_bits or 0
+
         def export_words(ep: int, is_eval: bool):
-            return actor_to_rpu_params(model.actor), 0.0
+            return actor_to_rpu_params(model.actor, fixed_frac=rpu_frac), 0.0
     else:
-        snapshot = PolicySnapshot(model.actor, device=args.device)
+        if cpu_q:
+            from Deploy.FPGA.pl_emulator import PLEmulatedPolicy
+            snapshot = PLEmulatedPolicy(model.actor, seed=args.seed)
+        else:
+            snapshot = PolicySnapshot(model.actor, device=args.device)
         tq = TransitionQueue(maxlen=4096)
         rig = threading.Thread(target=_cpu_rig_worker, name="rig", daemon=True,
                                args=(env, snapshot, tq, sync, msgs, stop),
@@ -1195,7 +1237,7 @@ def main(argv: list[str] | None = None) -> int:
         utd = n_grad_total / n_real_run if n_real_run else float("nan")
         nan = float("nan")
 
-        print(f"\n[ep {ep_i + 1}/{args.episodes}] ({mode}, {args.inference})  "
+        print(f"\n[ep {ep_i + 1}/{args.episodes}] ({mode}, {inference_label})  "
               f"steps={n_steps}  reward={ret:+.1f}  "
               f"mean_dt={_fmt(timing.get('mean_dt_ms', nan))}ms  "
               f"rest={_fmt(reset.get('rest_wait_s', nan), '.1f')}s"
@@ -1346,7 +1388,7 @@ def main(argv: list[str] | None = None) -> int:
             nsamp = steps.get("n_samples")
             for k in range(len(steps["period_ms"])):
                 step_timing_writer.writerow([
-                    args.inference, ep_i + 1, mode, int(steps["step"][k]),
+                    inference_label, ep_i + 1, mode, int(steps["step"][k]),
                     f"{steps['period_ms'][k]:.4f}",
                     "" if not np.isfinite(steps["delay_ms"][k]) else f"{steps['delay_ms'][k]:.4f}",
                     "" if comp is None else f"{comp[k]:.2f}",
@@ -1404,12 +1446,12 @@ def main(argv: list[str] | None = None) -> int:
         calls_ep, grad_ep, train_s_ep = 0, 0, 0.0
 
     if args.no_learn:
-        print(f"\nRunning policy ({args.inference} inference, no learning): "
+        print(f"\nRunning policy ({inference_label} inference, no learning): "
               f"{args.episodes} deterministic episodes × {args.episode_length_s} s "
               f"@ {control_freq:g} Hz; balance = |θ| < {args.balance_theta_rad:g} rad "
               f"for {args.balance_hold_s:g} s")
     else:
-        print(f"\nStarting fine-tune ({args.inference} inference): {args.episodes} episodes × "
+        print(f"\nStarting fine-tune ({inference_label} inference): {args.episodes} episodes × "
               f"{args.episode_length_s} s @ {control_freq:g} Hz, "
               f"K={args.gradient_steps}, lr={args.learning_rate}, sync={weight_sync}"
               + ((f", PL exploration {args.pl_explore}"
@@ -1557,13 +1599,13 @@ def main(argv: list[str] | None = None) -> int:
         (run_dir / "eval_candidate.zip").unlink(missing_ok=True)
         minutes = (time.monotonic() - rig_t0) / 60.0
         utd = n_grad_total / n_real_run if n_real_run else float("nan")
-        totals = {"inference": args.inference, "weight_sync": weight_sync,
+        totals = {"inference": inference_label, "weight_sync": weight_sync,
                   "episodes": n_episodes_done, "real_transitions": n_real_run,
                   "grad_steps_total": n_grad_total, "grad_per_transition": utd,
                   "rig_minutes": minutes}
         with open(run_dir / "run_summary.json", "w") as f:
             json.dump(totals, f, indent=2, default=float)
-        print(f"\n[{args.inference}] {n_episodes_done} episodes, {n_real_run} real transitions, "
+        print(f"\n[{inference_label}] {n_episodes_done} episodes, {n_real_run} real transitions, "
               f"{n_grad_total} gradient steps ({_fmt(utd)} per transition), "
               f"{minutes:.1f} rig minutes")
         print(f"Run artifacts in: {run_dir}")

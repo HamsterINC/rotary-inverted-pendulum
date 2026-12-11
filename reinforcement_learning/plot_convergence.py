@@ -35,14 +35,17 @@ from pathlib import Path
 
 import numpy as np
 
-PLATFORMS = {"cpu": "CPU (Linux)", "baremetal": "CPU (bare metal)", "pl": "PL"}
-PLATFORM_ORDER = ("cpu", "baremetal", "pl")
+PLATFORMS = {"cpu": "CPU (Linux)", "cpu_q": "CPU (Linux, Q6.9)",
+             "baremetal": "CPU (bare metal)", "baremetal_q": "CPU (bare metal, Q6.9)", "pl": "PL"}
+PLATFORM_ORDER = ("cpu", "cpu_q", "baremetal", "baremetal_q", "pl")
 # Validated categorical slots 1-3 (dataviz reference palette, light mode) plus
 # a secondary encoding (marker + line style) so identity is never colour alone
 # and the figure survives greyscale printing.
 STYLE = {
     "cpu":       dict(color="#2a78d6", marker="o", ls="-"),
+    "cpu_q":     dict(color="#7a4fc9", marker="D", ls="-."),
     "baremetal": dict(color="#eb6834", marker="s", ls="--"),
+    "baremetal_q": dict(color="#b8860b", marker="P", ls="--"),
     "pl":        dict(color="#1baf7a", marker="^", ls=":"),
 }
 TEXT, MUTED, GRID = "#0b0b0b", "#52514e", "#e4e3df"

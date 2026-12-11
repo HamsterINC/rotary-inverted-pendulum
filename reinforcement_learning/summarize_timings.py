@@ -44,8 +44,9 @@ from pathlib import Path
 
 import numpy as np
 
-PLATFORMS = {"cpu": "CPU (Linux)", "baremetal": "CPU (bare metal)", "pl": "PL"}
-PLATFORM_ORDER = ("cpu", "baremetal", "pl")
+PLATFORMS = {"cpu": "CPU (Linux)", "cpu_q": "CPU (Linux, Q6.9)",
+             "baremetal": "CPU (bare metal)", "baremetal_q": "CPU (bare metal, Q6.9)", "pl": "PL"}
+PLATFORM_ORDER = ("cpu", "cpu_q", "baremetal", "baremetal_q", "pl")
 COND_ORDER = ("train", "eval", "eval busy", "eval idle", "eval ?")
 
 # key, console header, latex header, format

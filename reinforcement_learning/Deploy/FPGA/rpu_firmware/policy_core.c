@@ -1,6 +1,8 @@
-/* policy_core.c - see policy_core.h. Pure C99 + libm, float32 throughout. */
+/* policy_core.c - see policy_core.h. Pure C99 + libm: float32, plus the PL's
+ * int16 fixed point for C_FIXED_FRAC. */
 #include "policy_core.h"
 #include "rpu_shared.h"
+#include "pl_luts.h"
 
 #include <math.h>
 
@@ -136,4 +138,79 @@ float sac_action(float mu, float log_std, float ls_min, float ls_max, int explor
     *ls_out = ls;
     *eps_out = eps;
     return tanhf(mu + expf(ls) * eps);
+}
+
+/* ---- PL fixed point ------------------------------------------------------ */
+
+static inline int32_t sat16(int32_t x)
+{
+    return x > 32767 ? 32767 : (x < -32768 ? -32768 : x);
+}
+
+/* Arithmetic right shift (floor), written out so it does not rely on how the
+ * compiler shifts negative numbers (numpy's >> floors). */
+static inline int32_t asr(int32_t x, int n)
+{
+    return x >= 0 ? (x >> n) : -(int32_t)((((uint32_t)-(int64_t)x) + ((1u << n) - 1u)) >> n);
+}
+
+int32_t q_from_float(float x, int frac)
+{
+    float v = rintf(ldexpf(x, frac));      /* default rounding mode: half to even */
+    if (v > 32767.0f)
+        return 32767;
+    if (v < -32768.0f)
+        return -32768;
+    return (int32_t)v;
+}
+
+static void dense_q(const int32_t *W, const int32_t *b, const int32_t *x, int32_t *y,
+                    int n_out, int n_in, int frac, int relu)
+{
+    for (int r = 0; r < n_out; ++r) {
+        const int32_t *wr = W + (uint32_t)r * (uint32_t)n_in;
+        uint32_t acc = (uint32_t)b[r] << frac;            /* wraps like the PL's 32-bit adder */
+        for (int c = 0; c < n_in; ++c)
+            acc += (uint32_t)(wr[c] * x[c]);              /* |int16 * int16| < 2^31 */
+        int32_t a = (int32_t)acc;
+        y[r] = (relu && a < 0) ? 0 : sat16(asr(a, frac));
+    }
+}
+
+void mlp_forward_q(const int32_t *w, const net_dims_t *d, const int32_t *x, int frac,
+                   int32_t *h1buf, int32_t *h2buf, int32_t *out)
+{
+    const int32_t *W1 = w;
+    const int32_t *b1 = W1 + d->h1 * d->n_in;
+    const int32_t *W2 = b1 + d->h1;
+    const int32_t *b2 = W2 + d->h2 * d->h1;
+    const int32_t *W3 = b2 + d->h2;
+    const int32_t *b3 = W3 + d->n_out * d->h2;
+    dense_q(W1, b1, x, h1buf, d->h1, d->n_in, frac, 1);
+    dense_q(W2, b2, h1buf, h2buf, d->h2, d->h1, frac, 1);
+    dense_q(W3, b3, h2buf, out, d->n_out, d->h2, frac, 0);
+}
+
+int32_t sac_action_q(int32_t mean, int32_t log_std, int frac, int explore, rng_t *r,
+                     int32_t *eps_out, int32_t *ls_out)
+{
+    int32_t lo = PL_LOG_STD_MIN * (1 << frac), hi = PL_LOG_STD_MAX * (1 << frac);
+    int32_t ls = log_std < lo ? lo : (log_std > hi ? hi : log_std);
+    int32_t eps = 0;
+    if (explore) {
+        float e = rintf(rng_normal(r) * (float)(1 << PL_EPS_FRAC));
+        eps = e > 32767.0f ? 32767 : (e < -32768.0f ? -32768 : (int32_t)e);
+    }
+    int32_t std = PL_EXP_LUT[(ls + (8 << frac)) >> (frac - 5)];   /* Q4.12, index >= 0 */
+    int psh = 24 - frac;
+    int32_t u = asr(std * eps + (1 << (psh - 1)), psh) + mean;   /* std < 2^15: no overflow */
+    int32_t mag_u = u < 0 ? -u : u;
+    int32_t idx = mag_u >> (frac - 7);
+    if (idx > 511)
+        idx = 511;
+    int tsh = 15 - frac;
+    int32_t mag = tsh ? (PL_TANH_LUT[idx] + (1 << (tsh - 1))) >> tsh : PL_TANH_LUT[idx];
+    *eps_out = eps;
+    *ls_out = ls;
+    return u < 0 ? -mag : mag;
 }

@@ -46,4 +46,30 @@ float rng_normal(rng_t *r);           /* N(0, 1) */
 float sac_action(float mu, float log_std, float ls_min, float ls_max, int explore,
                  rng_t *r, float *eps_out, float *ls_out);
 
+/* ---- PL fixed point (C_FIXED_FRAC != 0) ------------------------------------
+ * Bit-exact twin of the PL inference engine (weight_loader.reference_heads +
+ * sac_action_reference, i.e. inference_chip + sac_policy_head) and of
+ * pl_emulator.PLEmulatedPolicy: int16 Q.frac codes everywhere. The weight bank
+ * then holds one int32 code per parameter, same order as the float image. */
+/* valid frac: PL_FRAC_MIN..PL_FRAC_MAX (rpu_shared.h) */
+#define PL_EPS_FRAC      12        /* eps is a Q3.12 code */
+#define PL_LOG_STD_MIN   (-5)      /* sac_policy_head clamp */
+#define PL_LOG_STD_MAX   2
+
+/* float -> int16 Q.frac code: round half to even (numpy.round), saturate. */
+int32_t q_from_float(float x, int frac);
+
+/* Per layer: acc = (b << frac) + sum(a * w) in a wrapping 32-bit accumulator,
+ * out = sat16(acc >> frac), ReLU (acc < 0 -> 0) on the hidden layers.
+ * out[0] = mean, out[1] = log_std (unclamped), int16 codes. */
+void mlp_forward_q(const int32_t *w, const net_dims_t *d, const int32_t *x, int frac,
+                   int32_t *h1buf, int32_t *h2buf, int32_t *out);
+
+/* sac_policy_head: log_std clamped to [-5, 2], std from the exp table,
+ * u = mean + std * eps, action = tanh(u) from the tanh table. explore = 0:
+ * eps = 0. Returns the action code (Q.frac); writes the eps code (Q3.12) and
+ * the clamped log_std code. */
+int32_t sac_action_q(int32_t mean, int32_t log_std, int frac, int explore, rng_t *r,
+                     int32_t *eps_out, int32_t *ls_out);
+
 #endif /* POLICY_CORE_H */

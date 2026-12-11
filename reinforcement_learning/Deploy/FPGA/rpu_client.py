@@ -206,6 +206,7 @@ class RpuClient:
         self.host_timeout_ms = int(host_timeout_ms)
         self.lease_ms = int(lease_ms)
         self.obs_dim = 0
+        self.fixed_frac = 0
         self.dims: tuple[int, int, int, int] | None = None
         self._req_version = 0
         self._hb = 0
@@ -416,8 +417,11 @@ class RpuClient:
                   frame_feats: list[str], norm: dict, samples_per_tick: int,
                   sample_period_us: int, max_accel: float, sim_safe_limit: float,
                   term_limit: float, safe_limit_raw: float, brake_accel: float,
-                  accel_full_scale: float) -> None:
+                  accel_full_scale: float, fixed_frac: int = 0) -> None:
         """Static settings for the run (written while the R5 is idle).
+
+        fixed_frac: 0 = float32 network; n = the PL's int16 Q.n fixed point
+        (load_weights then takes actor_to_rpu_params(actor, fixed_frac=n)).
 
         frame_feats: names of the frame slots in order (FPGA_env._build_obs).
         norm: an OBS_NORM_PRESETS entry ({"feats": {name: spec}, "gain": g}).
@@ -474,6 +478,12 @@ class RpuClient:
             self.wf(S.C_NORM_P2 + k, p2)
         self.wf(S.C_LOG_STD_MIN, SB3_LOG_STD_MIN)
         self.wf(S.C_LOG_STD_MAX, SB3_LOG_STD_MAX)
+        fixed_frac = int(fixed_frac or 0)
+        if fixed_frac and not S.PL_FRAC_MIN <= fixed_frac <= S.PL_FRAC_MAX:
+            raise RpuError(f"fixed_frac {fixed_frac} outside "
+                           f"[{S.PL_FRAC_MIN}, {S.PL_FRAC_MAX}]")
+        self.w(S.C_FIXED_FRAC, fixed_frac)
+        self.fixed_frac = fixed_frac
         self.w(S.C_N_IN, n_in)
         self.w(S.C_H1, h1)
         self.w(S.C_H2, h2)
@@ -484,10 +494,16 @@ class RpuClient:
 
     # ------------------------------------------------------------------ weights
     def load_weights(self, params: np.ndarray, timeout_s: float = 0.2) -> int:
-        """Write a flat float32 weight image (actor_to_rpu_params) to the
-        inactive bank and commit it; the R5 takes it before its next inference.
+        """Write a flat weight image (actor_to_rpu_params) to the inactive bank
+        and commit it; the R5 takes it before its next inference. float32 for
+        the float network, int32 codes in fixed-point mode.
         Returns the new weight version."""
-        params = np.ascontiguousarray(params, dtype=np.float32).ravel()
+        want = np.int32 if self.fixed_frac else np.float32
+        if np.asarray(params).dtype != want:
+            raise RpuError(f"weight image is {np.asarray(params).dtype}, the R5 is configured "
+                           f"for {np.dtype(want).name} (fixed_frac "
+                           f"{self.fixed_frac})")
+        params = np.ascontiguousarray(params).ravel()
         if self.dims is not None:
             n_in, h1, h2, n_out = self.dims
             need = h1 * n_in + h1 + h2 * h1 + h2 + n_out * h2 + n_out
@@ -582,17 +598,23 @@ class RpuClient:
 
 
 # ---------------------------------------------------------------------- weights
-def actor_to_rpu_params(actor) -> np.ndarray:
-    """SB3 SAC actor -> flat float32 image for the R5:
+def actor_to_rpu_params(actor, fixed_frac: int = 0) -> np.ndarray:
+    """SB3 SAC actor -> flat image for the R5:
     W1[h1][n_in] b1 W2[h2][h1] b2 W3[2][h2] b3, W3/b3 = [mu; log_std].
-    The firmware hard-codes ReLU hidden layers and SB3's log_std clamp."""
+    The firmware hard-codes ReLU hidden layers and SB3's log_std clamp.
+    fixed_frac = n: int32 array of int16 Q.n codes, rounded exactly like the PL
+    upload (weight_loader.quantize), for C_FIXED_FRAC = n."""
     import torch as th
     from Deploy.FPGA.weight_loader import actor_float_params
     acts = [m for m in actor.latent_pi if not isinstance(m, th.nn.Linear)]
     if any(not isinstance(m, th.nn.ReLU) for m in acts):
         raise ValueError(f"R5 firmware implements ReLU only, actor has {acts}")
     W1, b1, W2, b2, W3, b3 = actor_float_params(actor, log_std=True)
-    return np.concatenate([W1.ravel(), b1, W2.ravel(), b2, W3.ravel(), b3]).astype(np.float32)
+    flat = np.concatenate([W1.ravel(), b1, W2.ravel(), b2, W3.ravel(), b3])
+    if fixed_frac:
+        from Deploy.FPGA.weight_loader import quantize
+        return quantize(flat, fixed_frac).astype(np.int32)
+    return flat.astype(np.float32)
 
 
 def rpu_dims(actor) -> tuple[int, int, int]:

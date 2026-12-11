@@ -29,6 +29,11 @@ Examples
   # fine-tune an existing float model under quantization
   python train_sac_qat.py --weight-bits 6 --act-bits 8 --init-from runs/fp/last.zip
 
+  # train exactly what the PL runs: int16 Q6.9 obs, weights, biases and
+  # activations (floored layer outputs), quantized log_std head
+  python train_sac_qat.py --pl-numerics --net-arch 256 256
+  python train_sac_qat.py --pl-numerics --init-from runs/fp/last.zip   # QAT fine-tune
+
   # headless eval of a trained checkpoint (uses the same quant flags)
   python train_sac_qat.py --qat-eval runs/q/last.zip --obs-word-bits 10
 """
@@ -76,6 +81,12 @@ from Training.qat import (
 def parse_qat_args(argv: list[str]):
     p = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     g = p.add_argument_group("quantization")
+    g.add_argument("--pl-numerics", action="store_true",
+                   help="Preset: the PL inference engine's fixed point (int16 Q6.9, "
+                        "weight_loader.FRAC_W) for observations, weights, biases and "
+                        "activations, plus the quantized log_std head. Same numerics as "
+                        "finetune_async --inference pl / --cpu-numerics pl. Excludes the "
+                        "other quantization flags.")
     g.add_argument("--obs-word-bits", default=None,
                    help="Total bits per observation dim (sign+int+frac). One int, one value "
                         "per frame feature [motor_pos,sin,cos,(motor_vel,pen_vel,)prev_act] "
@@ -84,7 +95,8 @@ def parse_qat_args(argv: list[str]):
     g.add_argument("--obs-frac-bits", default=None,
                    help="Alternative to --obs-word-bits: fixed fractional bits (same shapes).")
     g.add_argument("--obs-abs-max", default=None,
-                   help="Override |max| per obs dim (per-frame vector or full stacked vector). "
+                   help="Override |max| per obs dim (one value for all, per-frame vector or "
+                        "full stacked vector). "
                         "Default: derived from the env's obs_norm preset, "
                         "obs_include_velocities and obs_history_len.")
     g.add_argument("--weight-bits", type=int, default=None,
@@ -106,8 +118,24 @@ def parse_qat_args(argv: list[str]):
     return p.parse_known_args(argv)
 
 
+PL_FRAC = 9               # Deploy/FPGA/weight_loader.FRAC_W
+PL_ABS_MAX = 64.0         # int16 Q6.9 range
+
+
 def parse_all(argv: list[str]):
     qargs, rest = parse_qat_args(argv)
+    if qargs.pl_numerics:
+        clash = [f for f, v in (("--obs-word-bits", qargs.obs_word_bits),
+                                ("--obs-frac-bits", qargs.obs_frac_bits),
+                                ("--obs-abs-max", qargs.obs_abs_max),
+                                ("--weight-bits", qargs.weight_bits),
+                                ("--act-bits", qargs.act_bits),
+                                ("--no-pow2-scales", qargs.no_pow2_scales or None),
+                                ("--per-channel", qargs.per_channel or None)) if v is not None]
+        if clash:
+            raise SystemExit(f"--pl-numerics sets the quantization itself; drop {', '.join(clash)}")
+        qargs.obs_frac_bits = str(PL_FRAC)
+        qargs.obs_abs_max = str(PL_ABS_MAX)
     args = train_sac.parse_args(rest)
     if (args.dr_transport_delay_max is not None
             and args.dr_transport_delay_min > args.dr_transport_delay_max):
@@ -132,7 +160,9 @@ def build_quantizer(qargs, env) -> FixedPointQuantizer | None:
     if qargs.obs_abs_max:
         abs_max = np.asarray(_floats(qargs.obs_abs_max), dtype=np.float64)
         full = default_obs_abs_max(env).shape[0]
-        if abs_max.shape[0] == len(names):
+        if abs_max.shape[0] == 1:
+            abs_max = np.full(full, abs_max[0])
+        elif abs_max.shape[0] == len(names):
             abs_max = np.tile(abs_max, full // len(names))
         elif abs_max.shape[0] != full:
             raise ValueError(f"--obs-abs-max needs {len(names)} (per frame) or {full} "
@@ -162,6 +192,8 @@ def quantizer_from_thunk(qargs, base_thunk):
 
 
 def build_qcfg(qargs) -> QATConfig | None:
+    if getattr(qargs, "pl_numerics", False):
+        return QATConfig.pl(PL_FRAC)
     if qargs.weight_bits is None and qargs.act_bits is None:
         return None
     return QATConfig(
@@ -205,6 +237,8 @@ def check_quant_config(ckpt, quantizer, qcfg, *, check_qat: bool = True,
     if check_qat:
         now["qat"] = asdict(qcfg) if qcfg else None
         was["qat"] = saved.get("qat")
+        if was["qat"] is not None:          # runs from before fixed_frac existed
+            was["qat"] = {"fixed_frac": None, **was["qat"]}
 
     diffs = [f"  {k}: checkpoint={was[k]}  now={now[k]}" for k in now if now[k] != was[k]]
     if not diffs:

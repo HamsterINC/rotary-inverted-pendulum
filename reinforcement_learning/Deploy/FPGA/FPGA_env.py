@@ -213,6 +213,11 @@ class RealRotaryInvertedPendulumEnv(gym.Env):
         self.obs_norm_name = obs_norm
         self._obs_norm = OBS_NORM_PRESETS[obs_norm]
         self._obs_history: deque = deque(maxlen=self.obs_history_len)
+        # None: float observations. An int (e.g. 9): every observation value is
+        # rounded to an int16 Q.<bits> code, as the PL registers hold it
+        # (finetune_async --cpu-numerics pl), so the policy AND the replay
+        # buffer see the PL's input grid.
+        self.obs_frac_bits: int | None = None
 
         # Same RewardWeights construction as pendulum_env.py.
         self._reward_weights = RewardWeights(
@@ -516,6 +521,10 @@ class RealRotaryInvertedPendulumEnv(gym.Env):
             [_apply_norm(feats.get(k), v) * g for k, v in vals.items()],
             dtype=np.float32,
         )
+        if self.obs_frac_bits is not None:
+            lsb = float(1 << self.obs_frac_bits)    # = pl_emulator.quantize_obs
+            frame = (np.clip(np.round(frame.astype(np.float64) * lsb), -32768, 32767)
+                     / lsb).astype(np.float32)
 
         if not self._obs_history:
             self._obs_history.extend([frame] * self.obs_history_len)

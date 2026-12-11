@@ -179,7 +179,7 @@ TIMING_COLUMNS = [
 TIMING_KEYS = {"jitter_pct", "jitter_nom_pct", "jitter_ms", "delay_ms", "compute_us",
                "n_actions", "outliers", "off_nominal_pct"}
 # column / row order of the inference modes (others follow alphabetically)
-INFERENCE_ORDER = {"cpu": 0, "baremetal": 1, "pl": 2}
+INFERENCE_ORDER = {"cpu": 0, "cpu_q": 1, "baremetal": 2, "baremetal_q": 3, "pl": 4}
 
 
 def columns(timing: bool) -> list[tuple[str, str, str]]:
@@ -210,7 +210,7 @@ def print_table(rows: list[dict], markdown: bool, timing: bool = False) -> None:
         print("  ".join(v.ljust(w) if i == 0 else v.rjust(w) for i, (v, w) in enumerate(zip(b, widths))))
 
 
-INFERENCE_LABELS = {"cpu": "CPU", "pl": "PL", "baremetal": "Bare metal"}
+INFERENCE_LABELS = {"cpu": "CPU", "cpu_q": "CPU (Q6.9)", "baremetal_q": "Bare metal (Q6.9)", "pl": "PL", "baremetal": "Bare metal"}
 
 # (group, label, key, format); key "off_nominal_pct" is derived
 LATEX_ROWS = [

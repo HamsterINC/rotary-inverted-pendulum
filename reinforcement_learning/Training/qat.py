@@ -18,6 +18,14 @@ Three independent pieces:
    optionally power-of-two scales (=> shifts on the FPGA). Activations:
    EMA-tracked max-abs observer, signed/unsigned, power-of-two optional.
 
+   Fixed-point mode (`QATConfig.fixed_frac`, e.g. `QATConfig.pl()`): every
+   tensor uses ONE fixed int16 Q.<frac> grid instead of adaptive scales, the
+   arithmetic of the PL inference engine (inference_chip / sac_policy_head):
+   weights and biases rounded to nearest, layer outputs FLOORED (the PL's
+   `acc >> frac`) and saturated to int16, log_std quantized too and clamped
+   to the PL's [-5, 2]. Not modelled: the PL's tanh/exp lookup tables (about
+   one action LSB) and its 32-bit accumulator wrap (never reached in practice).
+
 3. `QATSACPolicy`: SB3 SACPolicy whose ACTOR is quantization-aware. Critics
    stay float (they never get deployed). Parameter names match a stock SB3
    actor (latent_pi.0.weight, mu.weight, ...), so a float checkpoint can be
@@ -199,6 +207,21 @@ class QATConfig:
     pow2_scales: bool = True           # round scales up to 2^k (shift-only requant)
     per_channel: bool = False          # per-output-channel weight scales
     act_momentum: float = 0.99         # EMA momentum of the activation observer
+    # Fixed-point mode: an int -> every weight, bias and activation is an int16
+    # code with this many fractional bits (scale 2^-fixed_frac, range
+    # [-32768, 32767]); the *_bits / pow2 / per_channel settings are then unused.
+    fixed_frac: Optional[int] = None
+
+    @classmethod
+    def pl(cls, frac: int = 9) -> "QATConfig":
+        """The PL inference engine's numerics: int16 Q6.9 everywhere
+        (weight_loader.FRAC_W = 9)."""
+        return cls(weight_bits=16, act_bits=16, bias_bits=16, pow2_scales=True,
+                   per_channel=False, fixed_frac=frac)
+
+
+INT16_MIN, INT16_MAX = -32768, 32767
+PL_LOG_STD_MIN, PL_LOG_STD_MAX = -5.0, 2.0   # sac_policy_head clamp
 
 
 def _scale_from_max(m: th.Tensor, qmax: int, pow2: bool) -> th.Tensor:
@@ -208,12 +231,18 @@ def _scale_from_max(m: th.Tensor, qmax: int, pow2: bool) -> th.Tensor:
     return scale
 
 
-def _ste_quant(x: th.Tensor, scale: th.Tensor, qmin: int, qmax: int) -> th.Tensor:
-    """Round-to-grid with clipped straight-through gradient (zero outside range)."""
+def _ste_quant(x: th.Tensor, scale: th.Tensor, qmin: int, qmax: int,
+               floor: bool = False) -> th.Tensor:
+    """Round-to-grid (or floor, as an arithmetic right shift does) with clipped
+    straight-through gradient (zero outside range)."""
     lo, hi = qmin * scale, qmax * scale
     xc = th.minimum(th.maximum(x, lo), hi)
-    q = th.round(xc / scale) * scale
+    q = (th.floor(xc / scale) if floor else th.round(xc / scale)) * scale
     return xc + (q - xc).detach()
+
+
+def _fixed_scale(frac: int, like: th.Tensor) -> th.Tensor:
+    return th.tensor(2.0 ** -frac, dtype=like.dtype, device=like.device)
 
 
 class ActQuant(nn.Module):
@@ -223,20 +252,26 @@ class ActQuant(nn.Module):
     quantization is switched off, so it is calibrated by the time QAT starts).
     """
 
-    def __init__(self, bits: Optional[int], signed: bool, momentum: float, pow2: bool):
+    def __init__(self, bits: Optional[int], signed: bool, momentum: float, pow2: bool,
+                 fixed_frac: Optional[int] = None):
         super().__init__()
         self.bits, self.signed, self.momentum, self.pow2 = bits, signed, momentum, pow2
+        self.fixed_frac = fixed_frac       # int16 Q.<fixed_frac>, floor (PL layer output)
         self.quant_on = True
         self.register_buffer("running_max", th.zeros(()))
         self.register_buffer("initialized", th.zeros((), dtype=th.bool))
 
     def _qrange(self) -> tuple[int, int]:
+        if self.fixed_frac is not None:
+            return (INT16_MIN if self.signed else 0), INT16_MAX
         if self.signed:
             qmax = 2 ** (self.bits - 1) - 1
             return -qmax, qmax
         return 0, 2 ** self.bits - 1
 
     def current_scale(self) -> th.Tensor:
+        if self.fixed_frac is not None:
+            return _fixed_scale(self.fixed_frac, self.running_max)
         # .clone(): never hand autograd a tensor that a later forward will mutate in place
         return _scale_from_max(self.running_max.detach().clone(), self._qrange()[1], self.pow2)
 
@@ -254,6 +289,8 @@ class ActQuant(nn.Module):
         if not self.quant_on or self.bits is None:
             return x
         qmin, qmax = self._qrange()
+        if self.fixed_frac is not None:    # fixed grid: no calibration needed
+            return _ste_quant(x, self.current_scale(), qmin, qmax, floor=True)
         q = _ste_quant(x, self.current_scale(), qmin, qmax)
         # th.where saves its condition for backward. SB3's SAC runs the actor several
         # times per gradient step (obs, then next_obs under no_grad) BEFORE backward, and
@@ -273,7 +310,8 @@ class QuantLinear(nn.Linear):
         self.cfg = cfg or QATConfig()
         self.quant_on = True
         self.out_q = (
-            ActQuant(self.cfg.act_bits, True, self.cfg.act_momentum, self.cfg.pow2_scales)
+            ActQuant(self.cfg.act_bits, True, self.cfg.act_momentum, self.cfg.pow2_scales,
+                     self.cfg.fixed_frac)
             if out_quant else None
         )
 
@@ -286,13 +324,20 @@ class QuantLinear(nn.Linear):
             new.bias.data.copy_(lin.bias.data)
         return new
 
+    def _qmin(self, qmax: int) -> int:
+        return INT16_MIN if self.cfg.fixed_frac is not None else -qmax
+
     def _w_scale(self) -> tuple[th.Tensor, int]:
+        if self.cfg.fixed_frac is not None:
+            return _fixed_scale(self.cfg.fixed_frac, self.weight), INT16_MAX
         qmax = 2 ** (self.cfg.weight_bits - 1) - 1
         w = self.weight.detach().abs()
         m = w.amax(dim=1, keepdim=True) if self.cfg.per_channel else w.max()
         return _scale_from_max(m, qmax, self.cfg.pow2_scales), qmax
 
     def _b_scale(self) -> tuple[th.Tensor, int]:
+        if self.cfg.fixed_frac is not None:
+            return _fixed_scale(self.cfg.fixed_frac, self.bias), INT16_MAX
         qmax = 2 ** (self.cfg.bias_bits - 1) - 1
         return _scale_from_max(self.bias.detach().abs().max(), qmax, self.cfg.pow2_scales), qmax
 
@@ -301,10 +346,10 @@ class QuantLinear(nn.Linear):
         if self.quant_on:
             if self.cfg.weight_bits is not None:
                 s, qmax = self._w_scale()
-                w = _ste_quant(w, s, -qmax, qmax)
+                w = _ste_quant(w, s, self._qmin(qmax), qmax)
             if b is not None and self.cfg.bias_bits is not None:
                 s, qmax = self._b_scale()
-                b = _ste_quant(b, s, -qmax, qmax)
+                b = _ste_quant(b, s, self._qmin(qmax), qmax)
         y = F.linear(x, w, b)
         return self.out_q(y) if self.out_q is not None else y
 
@@ -312,11 +357,11 @@ class QuantLinear(nn.Linear):
     def integer_params(self):
         """(w_int, w_scale, b_int, b_scale) for export."""
         s, qmax = self._w_scale()
-        w_int = th.clamp(th.round(self.weight / s), -qmax, qmax)
+        w_int = th.clamp(th.round(self.weight / s), self._qmin(qmax), qmax)
         b_int = b_scale = None
         if self.bias is not None and self.cfg.bias_bits is not None:
             b_scale, bq = self._b_scale()
-            b_int = th.clamp(th.round(self.bias / b_scale), -bq, bq)
+            b_int = th.clamp(th.round(self.bias / b_scale), self._qmin(bq), bq)
         return w_int, s, b_int, b_scale
 
 
@@ -327,7 +372,7 @@ class QActivation(nn.Module):
         super().__init__()
         self.act = act
         self.q = ActQuant(cfg.act_bits, not isinstance(act, nn.ReLU),
-                          cfg.act_momentum, cfg.pow2_scales)
+                          cfg.act_momentum, cfg.pow2_scales, cfg.fixed_frac)
 
     def forward(self, x):
         return self.q(self.act(x))
@@ -347,7 +392,9 @@ class QuantActor(Actor):
     """SB3 Actor with fake-quantized hidden layers and mu head.
 
     Only the mean path (latent_pi -> mu -> tanh) is what you deploy; the
-    log_std head is training-only and stays float.
+    log_std head is training-only and stays float, EXCEPT in fixed-point mode:
+    the PL samples tanh(mean + std * eps) itself, so log_std is quantized like
+    mu and clamped to the PL's [-5, 2].
     """
 
     def __init__(self, *args, qcfg: QATConfig, **kwargs):
@@ -362,6 +409,15 @@ class QuantActor(Actor):
                 layers.append(QActivation(m, qcfg))
         self.latent_pi = nn.Sequential(*layers)
         self.mu = QuantLinear.from_linear(self.mu, qcfg, out_quant=True)
+        self.fixed_point = qcfg.fixed_frac is not None
+        if self.fixed_point:
+            self.log_std = QuantLinear.from_linear(self.log_std, qcfg, out_quant=True)
+
+    def get_action_dist_params(self, obs):
+        mean_actions, log_std, kwargs = super().get_action_dist_params(obs)
+        if self.fixed_point:
+            log_std = th.clamp(log_std, PL_LOG_STD_MIN, PL_LOG_STD_MAX)
+        return mean_actions, log_std, kwargs
 
 
 class QATSACPolicy(SACPolicy):

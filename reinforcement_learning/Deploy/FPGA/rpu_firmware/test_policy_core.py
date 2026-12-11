@@ -6,7 +6,9 @@
    ctypes, the MLP forward pass against rpu_client.reference_forward (numpy),
    wrap_pi against pendulum_env._wrap_pi, apply_norm against _apply_norm, the
    SAC action against tanh(mu + exp(clamp(log_std)) * eps), and that the noise
-   generator draws N(0, 1).
+   generator draws N(0, 1). The fixed-point path (C_FIXED_FRAC: q_from_float,
+   mlp_forward_q, sac_action_q, pl_luts.h) must match the PL reference model
+   (weight_loader.reference_heads / sac_action_reference) bit for bit.
 2. Syntax-checks rpu_main.c against stub BSP headers (catches C errors without
    Vitis; the ARM asm itself is only checked by the real build).
 3. Checks that rpu_client parses every #define of rpu_shared.h and that the
@@ -37,6 +39,7 @@ sys.path.insert(0, str(RL_ROOT))
 sys.modules.setdefault("pynq", types.ModuleType("pynq"))      # rpu_client imports it lazily
 
 from Deploy.FPGA.rpu_client import RpuClient, RpuError, S, reference_forward  # noqa: E402
+from Deploy.FPGA import weight_loader as wl  # noqa: E402
 
 PI = math.pi
 
@@ -153,6 +156,79 @@ def test_core(lib: ctypes.CDLL) -> None:
                                ctypes.byref(eps), ctypes.byref(ls_out))
         assert eps.value == 0.0 and abs(a_det - math.tanh(mu)) < 1e-6
     print("  sac_action: stochastic and deterministic match SB3's squashed Gaussian")
+
+
+def test_fixed_point(lib: ctypes.CDLL) -> None:
+    I = ctypes.POINTER(ctypes.c_int32)
+    lib.q_from_float.argtypes = [ctypes.c_float, ctypes.c_int]
+    lib.q_from_float.restype = ctypes.c_int32
+    lib.mlp_forward_q.argtypes = [I, ctypes.POINTER(Dims), I, ctypes.c_int, I, I, I]
+    lib.sac_action_q.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_int, ctypes.c_int,
+                                 ctypes.POINTER(Rng), I, I]
+    lib.sac_action_q.restype = ctypes.c_int32
+    frac = wl.FRAC_W
+
+    # pl_luts.h == weight_loader tables
+    text = (HERE / "pl_luts.h").read_text()
+    for name, ref in (("PL_EXP_LUT", wl._EXP_LUT), ("PL_TANH_LUT", wl._TANH_LUT)):
+        body = text.split(name + "[512] = {")[1].split("};")[0]
+        vals = np.array([int(v) for v in body.replace("\n", " ").split(",") if v.strip()])
+        assert np.array_equal(vals, ref), f"{name} differs from weight_loader"
+    print("  pl_luts.h: exp / tanh tables match weight_loader")
+
+    rng = np.random.default_rng(1)
+    xs = np.concatenate([rng.uniform(-70, 70, 20000), (np.arange(-2000, 2000) + 0.5) / 512])
+    xs = xs.astype(np.float32)
+    got = np.array([lib.q_from_float(float(x), frac) for x in xs])
+    assert np.array_equal(got, wl.quantize(xs, frac)), "q_from_float != weight_loader.quantize"
+    print("  q_from_float: matches numpy round-half-even + saturation (incl. exact halves)")
+
+    for n_in, h1, h2 in ((6, 256, 256), (24, 128, 128), (24, 64, 32)):
+        d = Dims(n_in, h1, h2, 2)
+        shape = wl.NetShape(n_in // 6, h1, h2, 2)
+        params = [rng.normal(0, s, sh) for s, sh in ((0.4, (h1, n_in)), (0.2, h1), (0.15, (h2, h1)),
+                                                     (0.2, h2), (0.2, (2, h2)), (0.5, 2))]
+        params[0][0, 0] = 70.0                      # one saturating weight
+        codes = [wl.quantize(p, frac) for p in params]
+        words = wl.pack_weights(*codes, quantized=True)
+        flat = np.concatenate([c.ravel() for c in codes]).astype(np.int32)
+        obs = wl.quantize(rng.normal(0, 3, (400, n_in)), frac)
+        obs[0] = 32767                              # saturated inputs / accumulator extremes
+        m_ref, ls_ref = wl.reference_heads(words, obs, shape=shape)
+        h1b, h2b, out = (np.zeros(h1, np.int32), np.zeros(h2, np.int32), np.zeros(2, np.int32))
+        m_c, ls_c = np.zeros(len(obs), np.int64), np.zeros(len(obs), np.int64)
+        for i, o in enumerate(obs.astype(np.int32)):
+            o = np.ascontiguousarray(o)
+            lib.mlp_forward_q(flat.ctypes.data_as(I), ctypes.byref(d), o.ctypes.data_as(I), frac,
+                              h1b.ctypes.data_as(I), h2b.ctypes.data_as(I), out.ctypes.data_as(I))
+            m_c[i], ls_c[i] = out
+        assert np.array_equal(m_c, m_ref) and np.array_equal(ls_c, ls_ref), \
+            f"mlp_forward_q {n_in}x{h1}x{h2} differs from reference_heads"
+        print(f"  mlp_forward_q {n_in:>2}x{h1:>3}x{h2:>3}: bit-exact vs reference_heads "
+              f"({len(obs)} inputs)")
+
+    r = Rng()
+    lib.rng_seed(ctypes.byref(r), 99)
+    eps, ls = ctypes.c_int32(), ctypes.c_int32()
+    means = rng.integers(-32768, 32768, 6000)
+    lstds = rng.integers(-32768, 32768, 6000)
+    lstds[:3000] = rng.integers(-6 * 512, 3 * 512, 3000)    # mostly inside the clamp
+    seen_eps = []
+    for explore in (0, 1):
+        for m, l in zip(means, lstds):
+            a = lib.sac_action_q(int(m), int(l), frac, explore, ctypes.byref(r),
+                                 ctypes.byref(eps), ctypes.byref(ls))
+            a_ref, _ = wl.sac_action_reference(m, l, eps.value, frac)
+            assert a == int(a_ref), (m, l, eps.value, a, int(a_ref))
+            assert ls.value == min(max(l, -5 * 512), 2 * 512)
+            if explore:
+                seen_eps.append(eps.value)
+            else:
+                assert eps.value == 0
+    e = np.array(seen_eps) / 4096.0
+    assert abs(e.mean()) < 0.05 and abs(e.std() - 1) < 0.05, (e.mean(), e.std())
+    print(f"  sac_action_q: bit-exact vs sac_action_reference (deterministic + explore, "
+          f"eps std {e.std():.3f})")
 
 
 STUB_HEADERS = {
@@ -315,7 +391,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as t:
         tmp = Path(t)
         print("policy_core.c (host build):")
-        test_core(build(tmp))
+        lib = build(tmp)
+        test_core(lib)
+        test_fixed_point(lib)
         print("rpu_main.c:")
         test_main_syntax(tmp)
     print("rpu_shared.h:")

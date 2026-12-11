@@ -74,7 +74,7 @@
 #define SHM_UNCACHED_BYTES  0x080000u      /* 512 KiB, aligned to its size */
 
 #define RPU_MAGIC           0x52505531u    /* "RPU1" */
-#define RPU_FW_VERSION      3u
+#define RPU_FW_VERSION      4u     /* 4: C_FIXED_FRAC (PL fixed-point numerics) */
 
 /* ---- control block: word offsets ------------------------------------------ */
 /* firmware -> host */
@@ -105,6 +105,12 @@
 #define C_HOST_HEARTBEAT    15     /* host +1 while it supervises an episode */
 #define C_HOST_TIMEOUT_MS   76     /* 0: no host watchdog (max 8000) */
 #define C_HAS_SAMPLE_CYC    77     /* 1: axi_gpio_timing ch2 holds the sample cycle stamp */
+#define C_FIXED_FRAC        78     /* 0: float32 MLP. 7..14: the PL's int16 Q.<n> fixed
+                                    * point (policy_core mlp_forward_q / sac_action_q):
+                                    * the banks hold int32 codes, obs are rounded to Q.<n>,
+                                    * C_LOG_STD_MIN/MAX are ignored (PL clamp [-5, 2]) */
+#define PL_FRAC_MIN         7      /* tanh table index = |u| >> (frac - 7) */
+#define PL_FRAC_MAX         14
 
 /* host -> firmware: episode configuration (read at CMD_START) */
 #define C_GPIO_STEP         16     /* AXI GPIO base addresses (R5 view = phys) */

@@ -146,7 +146,8 @@ class RpuRotaryInvertedPendulumEnv(RealRotaryInvertedPendulumEnv):
             sim_safe_limit=MOTOR_SAFE_LIMIT_RAD,
             term_limit=MOTOR_LIMIT_RAD if self.terminate_on_hard_stop else 0.0,
             safe_limit_raw=SAFE_LIMIT_RAD, brake_accel=BRAKE_ACCEL,
-            accel_full_scale=ACCEL_FULL_SCALE)
+            accel_full_scale=ACCEL_FULL_SCALE,
+            fixed_frac=self.obs_frac_bits or 0)   # PL numerics on the R5 (--numerics pl)
 
     # ------------------------------------------------------------------ safety
     def _on_signal(self, *_):

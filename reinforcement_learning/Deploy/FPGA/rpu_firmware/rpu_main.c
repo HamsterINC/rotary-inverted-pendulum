@@ -8,7 +8,9 @@
  *     busy-waits for the PL sample N samples after the previous one
  *     -> reads the state from the low-level bitstream's AXI GPIOs
  *     -> builds the observation exactly like FPGA_env._build_obs
- *     -> runs the actor MLP in float32 and samples the SAC action
+ *     -> runs the actor MLP in float32 and samples the SAC action, or, with
+ *        C_FIXED_FRAC, the PL's int16 fixed-point network and SAC head bit for
+ *        bit (same numerics as --inference pl, see policy_core.h)
  *     -> applies FPGA_env.apply_action's rail rule and FpgaLowLevelClient's
  *        clamp / rail brake, writes the Q-format accel and strobes it
  *     -> reads back the PL loop-timing latch (axi_gpio_meas)
@@ -122,6 +124,7 @@ typedef struct {
     uint32_t ctrl_level, ctrl_stb;
     int samples_per_tick, sample_period_us, max_steps;
     int history, n_frame, explore;
+    int fixed_frac;                          /* 0: float32, else PL Q.<fixed_frac> */
     uint32_t seed, episode_id;
     float dt_jitter, obs_gain, ls_min, ls_max;
     int feat[8], norm_kind[8];
@@ -150,6 +153,8 @@ static uint32_t lease_seen, lease_cyc, lease_timeout_cyc;
 static float hist[MAX_OBS];                  /* stacked frames, oldest first */
 static float obs[MAX_OBS];
 static float h1buf[MAX_HIDDEN], h2buf[MAX_HIDDEN];
+static int32_t obs_q[MAX_OBS];               /* fixed-point path */
+static int32_t h1q[MAX_HIDDEN], h2q[MAX_HIDDEN];
 
 static inline int16_t sext16(uint32_t v) { return (int16_t)(v & 0xFFFFu); }
 static inline int32_t us_diff(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }
@@ -206,6 +211,7 @@ static int load_cfg(cfg_t *c)
     c->history = (int)CTRL[C_HISTORY];
     c->n_frame = (int)CTRL[C_N_FRAME];
     c->explore = CTRL[C_EXPLORE] != 0u;
+    c->fixed_frac = (int)CTRL[C_FIXED_FRAC];
     c->seed = CTRL[C_SEED];
     c->dt_jitter = ctrl_f(C_DT_JITTER);
     c->episode_id = CTRL[C_EPISODE_ID];
@@ -242,6 +248,8 @@ static int load_cfg(cfg_t *c)
     for (int k = 0; k < c->n_frame; ++k)
         if (c->feat[k] < FEAT_MOTOR_POS || c->feat[k] > FEAT_PREV_ACT)
             return ERR_CONFIG;
+    if (c->fixed_frac != 0 && (c->fixed_frac < PL_FRAC_MIN || c->fixed_frac > PL_FRAC_MAX))
+        return ERR_CONFIG;
     if (!have_weights)
         return ERR_NO_WEIGHTS;
     return ERR_NONE;
@@ -443,10 +451,14 @@ static void build_frame(const state_t *s, float motor_vel, float pen_vel, float 
     vals[FEAT_MOTOR_VEL] = motor_vel;
     vals[FEAT_PEN_VEL] = pen_vel;
     vals[FEAT_PREV_ACT] = clampf(prev, -1.0f, 1.0f);
-    for (int k = 0; k < cfg.n_frame; ++k)
+    for (int k = 0; k < cfg.n_frame; ++k) {
         out[k] = apply_norm(cfg.norm_kind[k], cfg.norm_p1[k], cfg.norm_p2[k],
                             vals[cfg.feat[k]]) * cfg.obs_gain;
+        if (cfg.fixed_frac)                  /* PL input grid (FPGA_env.obs_frac_bits) */
+            out[k] = ldexpf((float)q_from_float(out[k], cfg.fixed_frac), -cfg.fixed_frac);
+    }
 }
+
 
 /* Push a frame (history seeded with copies of the first frame, as in FPGA_env). */
 static void push_frame(const float *frame, int first)
@@ -471,6 +483,30 @@ typedef struct {
     uint32_t meas_period, meas_action, compute_cyc, wait_cyc;
     int32_t late_us;
 } rec_t;
+
+/* One inference: mean, clamped log_std, eps and action into r (floats, so the
+ * log and the transition look the same in both numerics). */
+static void infer(rec_t *r, rng_t *noise)
+{
+    if (!cfg.fixed_frac) {
+        float out[2];
+        mlp_forward(bank_ptr(active_bank), &cfg.dims, obs, h1buf, h2buf, out);
+        r->mean = out[0];
+        r->action = sac_action(out[0], out[1], cfg.ls_min, cfg.ls_max, cfg.explore,
+                               noise, &r->eps, &r->log_std);
+        return;
+    }
+    int f = cfg.fixed_frac;
+    int32_t out[2], eps, ls;
+    for (int i = 0; i < cfg.dims.n_in; ++i)
+        obs_q[i] = q_from_float(obs[i], f);  /* exact: obs are already on the grid */
+    mlp_forward_q((const int32_t *)bank_ptr(active_bank), &cfg.dims, obs_q, f, h1q, h2q, out);
+    int32_t a = sac_action_q(out[0], out[1], f, cfg.explore, noise, &eps, &ls);
+    r->mean = ldexpf((float)out[0], -f);
+    r->log_std = ldexpf((float)ls, -f);
+    r->eps = ldexpf((float)eps, -PL_EPS_FRAC);
+    r->action = ldexpf((float)a, -f);
+}
 
 static void log_record(const rec_t *r)
 {
@@ -549,11 +585,7 @@ static void run_episode(void)
         r.flags = F_HAS_ACTION | (step == 0 ? F_FIRST_ACTION : 0u)
                   | (late_us > 0 ? F_LATE : 0u) | (cfg.explore ? F_EXPLORED : 0u);
         memcpy(obs, hist, (size_t)cfg.dims.n_in * sizeof(float));
-        float out[2];
-        mlp_forward(bank_ptr(active_bank), &cfg.dims, obs, h1buf, h2buf, out);
-        r.mean = out[0];
-        r.action = sac_action(out[0], out[1], cfg.ls_min, cfg.ls_max, cfg.explore,
-                              &noise, &r.eps, &r.log_std);
+        infer(&r, &noise);
         if (CTRL[C_ABORT]) {                 /* last check before touching the motor */
             abort_reason = -1;
             stopped = 1;

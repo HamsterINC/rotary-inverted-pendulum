@@ -13,6 +13,11 @@ Restores everything fine-tuning needs, not just the network weights:
 and rebuilds the model with the training hyperparameters (net_arch, gamma,
 mirror buffer) instead of SB3 defaults.
 
+A quantization-aware checkpoint (Training/train_sac_qat.py: config.json has
+quant.qat) is rebuilt as a QATSACPolicy with the same QATConfig, so fine-tuning
+keeps training through the fake-quantized actor (e.g. --pl-numerics: the PL's
+Q6.9 arithmetic) instead of a float one.
+
 Usage on the Zynq:
     import json
     cfg = json.load(open("runs/<run>/config.json"))
@@ -86,7 +91,16 @@ def load_sac_for_finetune(zip_path, env, run_config=None, buffer_dir=None,
             obs_include_velocities=bool(cfg.get("obs_include_velocities", True)),
         )}
 
-    model = SAC("MlpPolicy", env, **kwargs)
+    qat = (cfg.get("quant") or {}).get("qat")
+    policy = "MlpPolicy"
+    if qat:
+        from Training.qat import QATConfig, QATSACPolicy
+        kwargs["policy_kwargs"]["qcfg"] = QATConfig(**qat)
+        policy = QATSACPolicy
+        if use_sde:
+            raise ValueError("QAT checkpoints have no gSDE actor (use_sde must be False)")
+
+    model = SAC(policy, env, **kwargs)
 
     with zipfile.ZipFile(zip_path, "r") as z:
         names = set(z.namelist())
@@ -114,9 +128,10 @@ def load_sac_for_finetune(zip_path, env, run_config=None, buffer_dir=None,
             print("WARNING: no pytorch_variables.pth, ent_coef reset to 1.0")
 
     if verbose:
-        print("Loaded %s: net_arch=%s gamma=%.4f ent_coef=%.4g mirror=%s"
+        print("Loaded %s: net_arch=%s gamma=%.4f ent_coef=%.4g mirror=%s%s"
               % (zip_path, net_arch, gamma,
-                 float(torch.exp(model.log_ent_coef.detach())), mirror))
+                 float(torch.exp(model.log_ent_coef.detach())), mirror,
+                 (" qat=%s" % kwargs["policy_kwargs"]["qcfg"]) if qat else ""))
 
     if buffer_dir is not None:
         load_buffer(model.replay_buffer, buffer_dir)
