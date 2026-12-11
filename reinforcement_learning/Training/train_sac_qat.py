@@ -488,6 +488,14 @@ def train_qat(args, qargs) -> Path:
     if qcfg is not None and qcfg.weight_bits is not None:
         export_actor(model.policy.actor, str(run_dir / "actor_int.npz"), quantizer)
         print(f"Integer actor exported to {run_dir / 'actor_int.npz'}")
+    # Same pickle-free buffer export as train_sac.train(): finetune_async.py
+    # loads runs/<run>/replay_buffer/ as its sim buffer. Without it a QAT
+    # fine-tune trains on real data only from the first --learning-starts steps.
+    if args.export_buffer:
+        from Training.portable_buffer import export_buffer
+        buf_dir = run_dir / "replay_buffer"
+        n = export_buffer(model.replay_buffer, buf_dir)
+        print(f"Replay buffer ({n} transitions) exported to {buf_dir}")
     return run_dir
 
 
