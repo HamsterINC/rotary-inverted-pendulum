@@ -1,0 +1,9 @@
+{
+  "inference": "baremetal_q",
+  "weight_sync": "continuous",
+  "episodes": 50,
+  "real_transitions": 16000,
+  "grad_steps_total": 2020,
+  "grad_per_transition": 0.12625,
+  "rig_minutes": 10.12041779665
+}
