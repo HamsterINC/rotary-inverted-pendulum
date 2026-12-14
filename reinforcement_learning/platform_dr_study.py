@@ -218,7 +218,7 @@ def stage_select(a) -> None:
         shutil.copyfile(best["ckpt"], run / "selected.zip")
         selected[(plat, seed)] = run / "selected.zip"
         print(f"[select] {run.name}: {Path(best['ckpt']).name} "
-              f"(return {best["return"]:.0f} +- {best['return_std']:.0f}, "
+              f"(return {best['return']:.0f} +- {best['return_std']:.0f}, "
               f"upright {best['upright']:.3f}) -> selected.zip")
         for s in mine:
             rows.append(dict(run=run.name, platform=plat, seed=seed, env=plat,
