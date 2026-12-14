@@ -487,6 +487,9 @@ class RotaryInvertedPendulumEnv(gym.Env):
         dr_motor_accel_range_rad_s2: tuple[float, float] | None = None,
         dr_transport_delay_range_s: tuple[float, float] | None = None,
         dr_control_dt_jitter_frac: float | None = None,
+        # Per-tick jitter on the transport delay, uniform +-this many SECONDS
+        # (DR only). None: +-0.1 control ticks (the historical default).
+        dr_delay_jitter_s: float | None = None,
         dr_theta_bias_max_rad: float | None = None,  # None → DR_THETA_BIAS_MAX_RAD
         dr_base_tilt_max_rad: float | None = None,   # None → DR_BASE_TILT_MAX_RAD
         obs_norm: str = "raw",
@@ -585,6 +588,8 @@ class RotaryInvertedPendulumEnv(gym.Env):
         )
         self._delay_s = self._fixed_transport_delay_s
         self._delay_jitter_steps = 0.1   # per-tick jitter, in control ticks (DR only)
+        self._dr_delay_jitter_s = (None if dr_delay_jitter_s is None
+                                   else float(dr_delay_jitter_s))
         self._kick_ticks_left = 0
         self._kick_value = 0.0
 
@@ -862,8 +867,10 @@ class RotaryInvertedPendulumEnv(gym.Env):
         # --- 2. Residual transport delay (fractional ticks, with jitter). ---
         d_steps = self._delay_s / actual_dt_s
         if self.domain_randomization:
-            d_steps += float(self.np_random.uniform(-self._delay_jitter_steps,
-                                                    self._delay_jitter_steps))
+            jit = (self._delay_jitter_steps if self._dr_delay_jitter_s is None
+                   else self._dr_delay_jitter_s / actual_dt_s)
+            if jit > 0.0:
+                d_steps += float(self.np_random.uniform(-jit, jit))
         lagged_action = float(self._delay.step(smoothed_action, max(0.0, d_steps))[0])
 
         # --- 3. Disturbance AFTER the delay: full amplitude, no filter echo. ---

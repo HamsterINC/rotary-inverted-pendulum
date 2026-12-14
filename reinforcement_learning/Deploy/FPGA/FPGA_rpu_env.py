@@ -265,6 +265,7 @@ class RpuRotaryInvertedPendulumEnv(RealRotaryInvertedPendulumEnv):
         steps = (rpu_step_timing(recs, clock_hz, self.rpu.cpu_hz)
                  if recs is not None and len(recs) else None)
         dim = self.observation_space.shape[0]
+        check = self._check_fixed_point(recs)
         return {
             "obs": np.asarray(O, dtype=np.float32).reshape(n, dim),
             "actions": np.asarray(A, dtype=np.float32).reshape(n, 1),
@@ -288,7 +289,36 @@ class RpuRotaryInvertedPendulumEnv(RealRotaryInvertedPendulumEnv):
             "step_timing": steps,
             "weight_versions": (np.unique(recs.weight_version[recs.flags & S.F_HAS_ACTION != 0])
                                 if recs is not None and len(recs) else np.array([], np.uint32)),
+            "rpu_check": check,
         }
+
+    def _check_fixed_point(self, recs: RpuRecords | None) -> dict | None:
+        """--numerics pl: recompute every logged tick with the PL reference
+        (pl_emulator.check_fixed_ticks) from the image of its weight version and
+        the logged eps, so the R5 is checked against Linux on the real rig."""
+        frac = self.rpu.fixed_frac
+        if not frac or recs is None or not len(recs):
+            return None
+        from Deploy.FPGA.pl_emulator import check_fixed_ticks, split_image
+        has = (recs.flags & S.F_HAS_ACTION) != 0
+        total: dict = {"n_unchecked": 0}
+        for ver in np.unique(recs.weight_version[has]):
+            sel = has & (recs.weight_version == ver)
+            image = self.rpu.images.get(int(ver))
+            if image is None:
+                total["n_unchecked"] += int(sel.sum())
+                continue
+            res = check_fixed_ticks(recs.obs[sel], recs.mean[sel], recs.log_std[sel],
+                                    recs.eps[sel], recs.action[sel],
+                                    split_image(image, self.rpu.dims), frac)
+            for k, v in res.items():
+                total[k] = max(total.get(k, 0), v) if k.startswith("max") else total.get(k, 0) + v
+        bad = {k: v for k, v in total.items() if k.endswith(("mismatch", "off_grid")) and v}
+        if bad:
+            print(f"  [warn] R5 fixed point differs from the PL reference in "
+                  f"{total.get('n', 0)} ticks: {bad} (max action err "
+                  f"{total.get('max_action_err', 0):.4f})")
+        return total
 
 
 def episode_balance_inputs(ep: dict):

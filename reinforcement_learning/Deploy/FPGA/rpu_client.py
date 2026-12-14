@@ -207,6 +207,9 @@ class RpuClient:
         self.lease_ms = int(lease_ms)
         self.obs_dim = 0
         self.fixed_frac = 0
+        # fixed point: the images by weight version, so the host can recompute
+        # every logged tick (FPGA_rpu_env checks the R5 against the PL reference)
+        self.images: dict[int, np.ndarray] = {}
         self.dims: tuple[int, int, int, int] | None = None
         self._req_version = 0
         self._hb = 0
@@ -522,6 +525,10 @@ class RpuClient:
         base = self.bank_base[bank]
         self.a[base:base + params.size] = params.view(np.uint32)
         self._req_version += 1
+        if self.fixed_frac:
+            self.images[self._req_version] = params.copy()
+            for v in [v for v in self.images if v < self._req_version - 64]:
+                del self.images[v]
         self.w(S.C_WB_REQ_BANK, bank)
         self.w(S.C_WB_REQ_VERSION, self._req_version)
         return self._req_version

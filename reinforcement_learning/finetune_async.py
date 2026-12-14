@@ -1211,6 +1211,7 @@ def main(argv: list[str] | None = None) -> int:
     recent_rewards: deque = deque(maxlen=100)
     recent_lengths: deque = deque(maxlen=100)
     n_real_run = 0              # real transitions collected in THIS run
+    rpu_check: dict = {}        # --inference baremetal --numerics pl: R5 vs PL reference
     n_grad_total = 0
     n_episodes_done = 0
     calls_ep, grad_ep, train_s_ep = 0, 0, 0.0
@@ -1395,6 +1396,9 @@ def main(argv: list[str] | None = None) -> int:
                     "" if nsamp is None else int(nsamp[k]),
                     learner_tag])
             step_timing_f.flush()
+        chk = payload.get("rpu_check") if isinstance(payload, dict) else None
+        for k, v in (chk or {}).items():
+            rpu_check[k] = max(rpu_check.get(k, 0), v) if k.startswith("max") else rpu_check.get(k, 0) + v
         if use_pl or use_rpu:
             ep = payload
             if not drop:
@@ -1603,6 +1607,12 @@ def main(argv: list[str] | None = None) -> int:
                   "episodes": n_episodes_done, "real_transitions": n_real_run,
                   "grad_steps_total": n_grad_total, "grad_per_transition": utd,
                   "rig_minutes": minutes}
+        if rpu_check:
+            totals["rpu_fixed_point_check"] = rpu_check
+            n_bad = sum(v for k, v in rpu_check.items() if k.endswith("mismatch"))
+            print(f"R5 fixed point vs PL reference: {rpu_check.get('n', 0)} ticks checked, "
+                  f"{n_bad} mismatches, {rpu_check.get('n_unchecked', 0)} unchecked "
+                  f"(weights no longer kept)")
         with open(run_dir / "run_summary.json", "w") as f:
             json.dump(totals, f, indent=2, default=float)
         print(f"\n[{inference_label}] {n_episodes_done} episodes, {n_real_run} real transitions, "

@@ -130,6 +130,7 @@ def make_env(
     dr_motor_accel_range_rad_s2: tuple[float, float] | None = None,
     dr_transport_delay_range_s: tuple[float, float] | None = None,
     dr_control_dt_jitter_frac: float | None = None,
+    dr_delay_jitter_s: float | None = None,
     control_freq_hz: float = 50.0,
     max_accel_rad_s2: float = 150.0,
     max_velocity_rad_s: float | None = None,
@@ -165,6 +166,7 @@ def make_env(
             dr_motor_accel_range_rad_s2=dr_motor_accel_range_rad_s2,
             dr_transport_delay_range_s=dr_transport_delay_range_s,
             dr_control_dt_jitter_frac=dr_control_dt_jitter_frac,
+            dr_delay_jitter_s=dr_delay_jitter_s,
             control_freq_hz=control_freq_hz,
             max_accel_rad_s2=max_accel_rad_s2,
             reward_stillness_bonus_weight=reward_stillness_bonus_weight,
@@ -229,6 +231,7 @@ def train(args: argparse.Namespace) -> Path:
         dr_transport_delay_range_s=dr_delay,
         dr_obs_staleness_range_s=dr_stale,
         dr_control_dt_jitter_frac=args.dr_dt_jitter_frac,
+        dr_delay_jitter_s=args.dr_delay_jitter_s,
         transport_delay_s=args.transport_delay_s,  # used when DR is off
         control_freq_hz=args.control_freq,
         max_accel_rad_s2=args.max_accel_rad_s2,
@@ -362,7 +365,7 @@ def train(args: argparse.Namespace) -> Path:
             best_model_save_path=str(run_dir),
             log_path=str(run_dir / "eval"),
             eval_freq=args.eval_freq,
-            n_eval_episodes=5,
+            n_eval_episodes=args.eval_episodes,
             deterministic=True,
             render=False,
         ),
@@ -682,6 +685,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         "'active correction' attractor on this rig. "
                         "Default (None) uses DR_CONTROL_DT_JITTER_FRAC=0.05 "
                         "from pendulum_env. Set 0.0 to disable.")
+    p.add_argument("--dr-delay-jitter-s", type=float, default=None,
+                   help="DR: per-tick jitter on the transport delay, uniform "
+                        "+-this many seconds (e.g. sqrt(3) x the measured delay "
+                        "std of a platform). Default (None): +-0.1 control ticks.")
+    p.add_argument("--eval-episodes", type=int, default=5,
+                   help="episodes per periodic sim eval (picks best_model.zip)")
     p.add_argument("--eval", default=None,
                    help="if set, skip training and render an eval rollout from this checkpoint")
     p.add_argument("--eval-seconds", type=float, default=30.0)

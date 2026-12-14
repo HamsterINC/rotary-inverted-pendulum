@@ -1,0 +1,144 @@
+{
+  "control_freq_hz": 100.0,
+  "timing_source": "timings.csv (thesis, 50 Hz, float policy)",
+  "timing": {
+    "pl": {
+      "train": {
+        "delay_ms": 0.1873,
+        "delay_std_us": 0.0,
+        "delay_p99_ms": 0.1873,
+        "period_std_us": 0.0
+      },
+      "eval": {
+        "delay_ms": 0.1873,
+        "delay_std_us": 0.0,
+        "delay_p99_ms": 0.1873,
+        "period_std_us": 0.0
+      }
+    },
+    "baremetal": {
+      "train": {
+        "delay_ms": 1.6693,
+        "delay_std_us": 130.35,
+        "delay_p99_ms": 2.0897,
+        "period_std_us": 165.63
+      },
+      "eval": {
+        "delay_ms": 1.5395,
+        "delay_std_us": 19.64,
+        "delay_p99_ms": 1.6389,
+        "period_std_us": 17.89
+      }
+    },
+    "cpu": {
+      "train": {
+        "delay_ms": 4.4713,
+        "delay_std_us": 1046.27,
+        "delay_p99_ms": 8.43,
+        "period_std_us": 1358.11
+      },
+      "eval": {
+        "delay_ms": 3.1459,
+        "delay_std_us": 290.4,
+        "delay_p99_ms": 4.3776,
+        "period_std_us": 259.15
+      }
+    }
+  },
+  "dr": {
+    "pl": {
+      "delay_min_s": 0.0001873,
+      "delay_max_s": 0.0001873,
+      "delay_jitter_s": 0.0,
+      "dt_jitter_frac": 0.0
+    },
+    "baremetal": {
+      "delay_min_s": 0.0015002,
+      "delay_max_s": 0.0020897,
+      "delay_jitter_s": 0.0002258,
+      "dt_jitter_frac": 0.02869
+    },
+    "cpu": {
+      "delay_min_s": 0.0025651,
+      "delay_max_s": 0.00843,
+      "delay_jitter_s": 0.0018122,
+      "dt_jitter_frac": 0.23523
+    }
+  },
+  "train_args": [
+    "--pl-numerics",
+    "--domain-randomization",
+    "--net-arch",
+    "256,256",
+    "--obs-history-len",
+    "1",
+    "--action-smooth-window",
+    "1",
+    "--control-freq",
+    "100"
+  ],
+  "total_steps": 100000,
+  "select_episodes": 50,
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "models": [
+    {
+      "platform": "pl",
+      "seed": 0,
+      "run": "Training/runs/B100_pl_s0",
+      "checkpoint": "selected.zip"
+    },
+    {
+      "platform": "baremetal",
+      "seed": 0,
+      "run": "Training/runs/B100_baremetal_s0",
+      "checkpoint": "selected.zip"
+    },
+    {
+      "platform": "cpu",
+      "seed": 0,
+      "run": "Training/runs/B100_cpu_s0",
+      "checkpoint": "selected.zip"
+    },
+    {
+      "platform": "pl",
+      "seed": 1,
+      "run": "Training/runs/B100_pl_s1",
+      "checkpoint": "selected.zip"
+    },
+    {
+      "platform": "baremetal",
+      "seed": 1,
+      "run": "Training/runs/B100_baremetal_s1",
+      "checkpoint": "selected.zip"
+    },
+    {
+      "platform": "cpu",
+      "seed": 1,
+      "run": "Training/runs/B100_cpu_s1",
+      "checkpoint": "selected.zip"
+    },
+    {
+      "platform": "pl",
+      "seed": 2,
+      "run": "Training/runs/B100_pl_s2",
+      "checkpoint": "selected.zip"
+    },
+    {
+      "platform": "baremetal",
+      "seed": 2,
+      "run": "Training/runs/B100_baremetal_s2",
+      "checkpoint": "selected.zip"
+    },
+    {
+      "platform": "cpu",
+      "seed": 2,
+      "run": "Training/runs/B100_cpu_s2",
+      "checkpoint": "selected.zip"
+    }
+  ],
+  "created": "2026-12-12 19:23:05"
+}

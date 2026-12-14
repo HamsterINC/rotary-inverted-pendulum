@@ -55,6 +55,45 @@ def _forward_int(params, obs_codes: np.ndarray, frac: int):
     return a[:, 0], log_std
 
 
+def split_image(image, dims) -> tuple[np.ndarray, ...]:
+    """Flat weight image (rpu_client.actor_to_rpu_params order: W1, b1, W2, b2,
+    W3, b3, torch layout) -> the params tuple _forward_int takes (float64)."""
+    n_in, h1, h2, n_out = dims
+    flat = np.asarray(image, dtype=np.float64).ravel()
+    out, pos = [], 0
+    for fan_in, fan_out in ((n_in, h1), (h1, h2), (h2, n_out)):
+        out.append(flat[pos:pos + fan_out * fan_in].reshape(fan_out, fan_in))
+        pos += fan_out * fan_in
+        out.append(flat[pos:pos + fan_out])
+        pos += fan_out
+    if pos != flat.size:
+        raise ValueError(f"image has {flat.size} values, dims {dims} need {pos}")
+    return tuple(out)
+
+
+def check_fixed_ticks(obs, mean, log_std, eps, action, params, frac: int = FRAC_W) -> dict:
+    """Recompute logged fixed-point ticks (e.g. the R5's step log) with the PL
+    reference and count where they differ. obs (N, in), the rest (N,), all as
+    the logged floats; params from split_image of the image those ticks ran.
+    eps is the logged noise (Q3.12), so stochastic ticks are checked too."""
+    scale = float(1 << frac)
+    obs = np.asarray(obs, dtype=np.float64)
+    codes = np.round(obs * scale)
+    off_grid = int(np.count_nonzero(np.abs(obs * scale - codes) > 1e-6))
+    m_ref, ls_ref = _forward_int(params, codes.astype(np.int64), frac)
+    eps_c = np.round(np.asarray(eps, dtype=np.float64) * (1 << EPS_FRAC)).astype(np.int64)
+    a_ref, _ = sac_action_reference(m_ref, ls_ref, eps_c, frac)
+    ls_ref = np.clip(ls_ref, -5 << frac, 2 << frac)
+    got = lambda v: np.round(np.asarray(v, dtype=np.float64) * scale).astype(np.int64)
+    d_mean = got(mean) - m_ref
+    d_act = got(action) - np.asarray(a_ref, dtype=np.int64)
+    return {"n": int(len(codes)), "obs_off_grid": off_grid,
+            "mean_mismatch": int(np.count_nonzero(d_mean)),
+            "log_std_mismatch": int(np.count_nonzero(got(log_std) - ls_ref)),
+            "action_mismatch": int(np.count_nonzero(d_act)),
+            "max_action_err": float(np.abs(d_act).max(initial=0)) / scale}
+
+
 class PLEmulatedPolicy:
     """Drop-in replacement for async_control.PolicySnapshot that runs the PL's
     fixed-point network. refresh_from() re-exports the actor exactly like a PL
@@ -101,4 +140,4 @@ class PLEmulatedPolicy:
         return (action.astype(np.float32) / np.float32(1 << self.frac)).reshape(-1)[:1]
 
 
-__all__ = ["PLEmulatedPolicy", "quantize_obs", "EPS_FRAC"]
+__all__ = ["PLEmulatedPolicy", "quantize_obs", "split_image", "check_fixed_ticks", "EPS_FRAC"]

@@ -300,6 +300,7 @@ def _train_env_kwargs(args) -> dict:
         dr_obs_staleness_range_s=dr["stale"],
         transport_delay_s=args.transport_delay_s,  # used when DR is off
         dr_control_dt_jitter_frac=args.dr_dt_jitter_frac,
+        dr_delay_jitter_s=args.dr_delay_jitter_s,
         dr_theta_bias_max_rad=args.dr_theta_bias_max_rad,
         upright_reset_frac=args.upright_reset_frac,
     )
@@ -472,7 +473,7 @@ def train_qat(args, qargs) -> Path:
     cbs += [
         EvalCallback(eval_env, best_model_save_path=str(run_dir),
                      log_path=str(run_dir / "eval"), eval_freq=args.eval_freq,
-                     n_eval_episodes=5, deterministic=True, render=False),
+                     n_eval_episodes=args.eval_episodes, deterministic=True, render=False),
         CheckpointCallback(save_freq=args.checkpoint_freq,
                            save_path=str(run_dir / "checkpoints"), name_prefix="sac",
                            save_replay_buffer=False, save_vecnormalize=False),
