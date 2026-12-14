@@ -14,7 +14,7 @@ the same way each time. The --disturbance text is saved with every run; the
 script refuses to mix two different texts in one --group.
 
 rig:
-    finetune_async.py on Training/runs/B100_<platform>_s<seed>/selected.zip,
+    finetune_async.py on Training/runs/B50_<platform>_s<seed>/selected.zip,
     -> runs/<group>/<platform>_s<seed>_r<repeat>/
     The platform order rotates per seed and repeat, so slow rig drift does not
     favour one platform. Finished runs are skipped; a run with too few episodes
@@ -47,7 +47,7 @@ from pathlib import Path
 import platform_dr_study as study
 
 HERE = Path(__file__).resolve().parent
-GROUP = "B100_disturbance"
+GROUP = "B50_disturbance"
 # run folders are written to runs/ on the board and sometimes moved afterwards
 RUN_ROOTS = (HERE / "runs", HERE / "SIM_REAL")
 EPISODES = 30                       # = the clean runs (platform_dr_study.FINETUNE_ARGS)

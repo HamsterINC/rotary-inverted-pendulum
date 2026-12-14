@@ -1,6 +1,6 @@
 {
   "format_version": 1,
-  "n_transitions": 120000,
+  "n_transitions": 200000,
   "source_buffer_size": 400000,
   "n_envs": 1,
   "obs_shape": [
@@ -15,7 +15,7 @@
     "observations": {
       "dtype": "<f4",
       "shape": [
-        120000,
+        200000,
         1,
         6
       ]
@@ -23,7 +23,7 @@
     "next_observations": {
       "dtype": "<f4",
       "shape": [
-        120000,
+        200000,
         1,
         6
       ]
@@ -31,7 +31,7 @@
     "actions": {
       "dtype": "<f4",
       "shape": [
-        120000,
+        200000,
         1,
         1
       ]
@@ -39,21 +39,21 @@
     "rewards": {
       "dtype": "<f4",
       "shape": [
-        120000,
+        200000,
         1
       ]
     },
     "dones": {
       "dtype": "<f4",
       "shape": [
-        120000,
+        200000,
         1
       ]
     },
     "timeouts": {
       "dtype": "<f4",
       "shape": [
-        120000,
+        200000,
         1
       ]
     }

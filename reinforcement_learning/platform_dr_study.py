@@ -1,7 +1,8 @@
 """platform_dr_study.py - option B: one QAT policy per platform, its domain
 randomisation set from that platform's MEASURED loop timing, several seeds,
 the same checkpoint selection for all, then fine-tuning on the rig in a
-balanced order. 100 Hz throughout.
+balanced order. 50 Hz throughout (the B100_* runs and B100_study are the older
+100 Hz version).
 
 Run from reinforcement_learning/. One command per machine:
 
@@ -12,20 +13,22 @@ Run from reinforcement_learning/. One command per machine:
 Stages (each skips work that is already done, so re-running continues
 where it stopped):
 
-    train    Training.train_sac_qat --pl-numerics, 100 Hz, for every
-             platform x seed -> Training/runs/B100_<platform>_s<seed>/
+    train    Training.train_sac_qat --pl-numerics, 50 Hz, for every
+             platform x seed -> Training/runs/B50_<platform>_s<seed>/
     select   every saved checkpoint of a run (checkpoints/, best_model,
              last) is scored on --select-episodes sim episodes under ITS
              platform's DR with the PL's fixed-point numerics (deterministic,
              the same episode seeds for every candidate); the winner is
              copied to <run>/selected.zip. Also scores each selected model
              under every platform's DR (the specialisation table). Writes
-             B100_study/manifest.json and B100_study/selection.csv.
-    rig      finetune_async.py on each selected model on its own platform,
-             -> runs/B100_rig/<platform>_s<seed>/. The order is a Latin
+             B50_study/manifest.json and B50_study/selection.csv.
+    rig      finetune_async.py on each B50_*/selected.zip on its own platform,
+             -> runs/B50_rig/<platform>_s<seed>/. The order is a Latin
              square over seeds (pl/baremetal/cpu, then baremetal/cpu/pl, ...)
-             so slow rig drift does not favour one platform.
-    summary  summarize_runs.py + summarize_timings.py on runs/B100_rig, and
+             so slow rig drift does not favour one platform. The 100 Hz models
+             (B100_*) run with --rates 100, or after the 50 Hz ones with
+             --rates 50,100 -> runs/B100_rig/.
+    summary  summarize_runs.py + summarize_timings.py on runs/B50_rig, and
              one line per platform: mean ± std over seeds.
 
 The training/finetune runs need the trained run folders on the board (commit
@@ -35,7 +38,7 @@ Timing DR (THESIS_TIMING below, from timings.csv / summarize_timings.py,
 measured at 50 Hz with the float policy):
     delay range     [eval-idle mean - 2 std, max(train p99, eval p99)]   per episode
     delay jitter    +- sqrt(3) x train-busy delay std                    per tick
-    period jitter   +- sqrt(3) x train-busy period std / 10 ms           per tick
+    period jitter   +- sqrt(3) x train-busy period std / 20 ms           per tick
 (a uniform +-sqrt(3)·sigma has std sigma). Everything else in the sim and
 its DR (plant, friction, accel, obs noise, staleness, theta bias) is the same
 for all platforms: the platforms share the rig and the low-level bitstream,
@@ -56,9 +59,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TRAIN_RUNS = HERE / "Training" / "runs"
-STUDY = HERE / "B100_study"
+STUDY = HERE / "B50_study"
 MANIFEST = STUDY / "manifest.json"
-RIG_GROUP = "B100_rig"                      # finetune_async: runs/B100_rig/<name>
+RIG_GROUP = "B50_rig"                      # finetune_async: runs/B50_rig/<name>
 RIG_RUNS = HERE / "runs" / RIG_GROUP
 
 CONTROL_FREQ = 50.0
@@ -83,8 +86,7 @@ THESIS_TIMING = {
     },
 }
 
-# Same task as Model_*_qat, at 100 Hz. 360k steps = the simulated time of
-# 180k steps at 50 Hz.
+# Same task and control rate as Model_*_qat.
 TRAIN_ARGS = [
     "--pl-numerics", "--domain-randomization", "--net-arch", "256,256",
     "--obs-history-len", "1", "--action-smooth-window", "1",
@@ -92,6 +94,8 @@ TRAIN_ARGS = [
 ]
 FINETUNE_ARGS = ["--episodes", "30", "--dt-jitter-frac", "0.0", "--reset-settle-s", "5",
                  "--eval-learner", "idle"]
+# The PL's control rate is fixed in its bitstream. 50 Hz = FpgaDeployClient's default.
+PL_BITSTREAM = {100: "Deploy/FPGA/FPGA_DEPLOYMENT_100HERTZ.xsa"}
 
 
 def timing_dr(platform: str) -> dict:
@@ -117,7 +121,7 @@ def dr_args(platform: str) -> list[str]:
 
 
 def run_name(platform: str, seed: int) -> str:
-    return f"B100_{platform}_s{seed}"
+    return f"B50_{platform}_s{seed}"
 
 
 def train_argv(platform: str, seed: int, a) -> list[str]:
@@ -280,30 +284,49 @@ def rig_order(models: list[dict], seeds: list[int], platforms: list[str]) -> lis
 
 
 def stage_rig(a, extra: list[str]) -> int:
-    if not MANIFEST.exists():
-        raise SystemExit(f"{MANIFEST.relative_to(HERE)} missing: run the select stage on the "
-                         "PC and copy/pull B100_study/ and the B100_* run folders here")
-    man = json.loads(MANIFEST.read_text())
+    """Fine-tune Training/runs/B<rate>_<platform>_s<seed>/selected.zip, all 50 Hz
+    models first, then (only if --rates asks for it) the 100 Hz ones."""
     platforms = [p for p in PLATFORMS if p in a.platforms]
-    seeds = [s for s in man["seeds"] if s in a.seeds]
+    jobs = []
+    for hz in sorted(a.rates):
+        models = [{"platform": p, "seed": s, "hz": hz,
+                   "run": f"Training/runs/B{hz}_{p}_s{s}"} for s in a.seeds for p in platforms]
+        jobs += rig_order(models, a.seeds, platforms)
+    problems = []
+    for m in jobs:                              # check everything before the motor moves
+        run = HERE / m["run"]
+        if not (run / "selected.zip").exists():
+            problems.append(f"{m['run']}: no selected.zip")
+            continue
+        trained = json.loads((run / "config.json").read_text()).get("control_freq_hz")
+        if trained != m["hz"]:
+            problems.append(f"{m['run']}: trained at {trained} Hz, not {m['hz']} Hz")
+    if problems:
+        raise SystemExit("[rig] cannot start:\n  " + "\n  ".join(problems)
+                         + "\nRun the select stage on the PC and pull the run folders here")
+
     failed = []
-    for m in rig_order(man["models"], seeds, platforms):
+    for m in jobs:
+        group = f"B{m['hz']}_rig"
         name = f"{m['platform']}_s{m['seed']}"
-        out = RIG_RUNS / name
+        label = f"{group}/{name}"
+        out = HERE / "runs" / group / name
         if (out / "run_summary.json").exists():
-            print(f"[rig] {name}: done, skipping")
+            print(f"[rig] {label}: done, skipping")
             continue
         if out.exists():
             stale = out.with_name(f"{name}_incomplete_{time.strftime('%Y%m%d_%H%M%S')}")
-            print(f"[rig] {name}: unfinished folder moved to {stale.name}")
+            print(f"[rig] {label}: unfinished folder moved to {stale.name}")
             out.rename(stale)
+        bitstream = PL_BITSTREAM.get(m["hz"]) if m["platform"] == "pl" else None
         cmd = [sys.executable, "finetune_async.py", m["run"], "--inference", m["platform"],
-               "--checkpoint", m["checkpoint"], "--control-freq", f"{CONTROL_FREQ:g}",
-               *FINETUNE_ARGS, "--run-name", f"{RIG_GROUP}/{name}", *extra]
-        print(f"\n[rig] {name}: {' '.join(cmd[1:])}", flush=True)
+               "--checkpoint", "selected.zip", "--control-freq", str(m["hz"]),
+               *FINETUNE_ARGS, *(["--bitstream", bitstream] if bitstream else []),
+               "--run-name", label, *extra]
+        print(f"\n[rig] {label}: {' '.join(cmd[1:])}", flush=True)
         if subprocess.run(cmd, cwd=HERE).returncode != 0:
-            print(f"[rig] {name}: FAILED (re-run the rig stage to retry it)")
-            failed.append(name)
+            print(f"[rig] {label}: FAILED (re-run the rig stage to retry it)")
+            failed.append(label)
     if failed:
         print(f"\n[rig] failed: {', '.join(failed)}")
     return 1 if failed else 0
@@ -351,6 +374,8 @@ def main(argv=None) -> int:
     p.add_argument("--total-steps", type=int, default=360_000)
     p.add_argument("--checkpoint-freq", type=int, default=20_000,
                    help="checkpoint (= selection candidate) and periodic eval interval")
+    p.add_argument("--rates", type=lambda s: [int(x) for x in s.split(",")], default=[50],
+                   help="[rig] which models: 50 (default), 100, or 50,100 (50 Hz first)")
     p.add_argument("--select-episodes", type=int, default=50)
     p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1),
                    help="processes for the select stage")
@@ -358,6 +383,8 @@ def main(argv=None) -> int:
     bad = [x for x in a.platforms if x not in PLATFORMS]
     if bad:
         p.error(f"unknown platform(s) {bad}; choose from {PLATFORMS}")
+    if not a.rates or set(a.rates) - {50, 100}:
+        p.error("--rates takes 50, 100 or 50,100")
     if extra and a.stage != "rig":
         p.error(f"unrecognised arguments {extra} (extra arguments are passed to "
                 "finetune_async.py in the rig stage only)")

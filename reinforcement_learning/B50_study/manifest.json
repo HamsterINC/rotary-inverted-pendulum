@@ -80,27 +80,65 @@
   "total_steps": 60000,
   "select_episodes": 50,
   "seeds": [
-    0
+    0,
+    1,
+    2
   ],
   "models": [
     {
       "platform": "pl",
       "seed": 0,
-      "run": "Training/runs/B100_pl_s0",
+      "run": "Training/runs/B50_pl_s0",
       "checkpoint": "selected.zip"
     },
     {
       "platform": "baremetal",
       "seed": 0,
-      "run": "Training/runs/B100_baremetal_s0",
+      "run": "Training/runs/B50_baremetal_s0",
       "checkpoint": "selected.zip"
     },
     {
       "platform": "cpu",
       "seed": 0,
-      "run": "Training/runs/B100_cpu_s0",
+      "run": "Training/runs/B50_cpu_s0",
+      "checkpoint": "selected.zip"
+    },
+    {
+      "platform": "pl",
+      "seed": 1,
+      "run": "Training/runs/B50_pl_s1",
+      "checkpoint": "selected.zip"
+    },
+    {
+      "platform": "baremetal",
+      "seed": 1,
+      "run": "Training/runs/B50_baremetal_s1",
+      "checkpoint": "selected.zip"
+    },
+    {
+      "platform": "cpu",
+      "seed": 1,
+      "run": "Training/runs/B50_cpu_s1",
+      "checkpoint": "selected.zip"
+    },
+    {
+      "platform": "pl",
+      "seed": 2,
+      "run": "Training/runs/B50_pl_s2",
+      "checkpoint": "selected.zip"
+    },
+    {
+      "platform": "baremetal",
+      "seed": 2,
+      "run": "Training/runs/B50_baremetal_s2",
+      "checkpoint": "selected.zip"
+    },
+    {
+      "platform": "cpu",
+      "seed": 2,
+      "run": "Training/runs/B50_cpu_s2",
       "checkpoint": "selected.zip"
     }
   ],
-  "created": "2026-12-14 12:00:58"
+  "created": "2026-12-14 14:43:35"
 }
