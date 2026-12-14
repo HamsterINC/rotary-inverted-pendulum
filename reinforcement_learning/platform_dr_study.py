@@ -56,12 +56,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TRAIN_RUNS = HERE / "Training" / "runs"
-STUDY = HERE / "B100_study"
+STUDY = HERE / "B50_study"
 MANIFEST = STUDY / "manifest.json"
-RIG_GROUP = "B100_rig"                      # finetune_async: runs/B100_rig/<name>
+RIG_GROUP = "B50_rig"                      # finetune_async: runs/B100_rig/<name>
 RIG_RUNS = HERE / "runs" / RIG_GROUP
 
-CONTROL_FREQ = 100.0
+CONTROL_FREQ = 50.0
 PLATFORMS = ("pl", "baremetal", "cpu")      # finetune_async --inference
 
 # Measured loop timing (timings.csv): delays in ms, stds in us.

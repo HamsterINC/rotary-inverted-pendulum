@@ -137,7 +137,7 @@ def _apply_norm(spec, x: float) -> float:
 GRAVITY = 9.81
 
 # Pendulum-angle encoder: AS5047P, 14-bit (16384 counts/rev), read over SPI.
-ENCODER_CPR = 16384
+ENCODER_CPR = 4000
 PENDULUM_LSB_RAD = 2.0 * math.pi / ENCODER_CPR
 MAX_PENDULUM_VEL_RAD_S = 32.0  # Typical max swing-up velocity
 
