@@ -34,7 +34,7 @@
     "--control-freq",
     "50",
     "--episodes",
-    "50",
+    "30",
     "--dt-jitter-frac",
     "0.0",
     "--reset-settle-s",
@@ -44,5 +44,5 @@
     "--run-name",
     "B100_rig/baremetal_s0"
   ],
-  "started": "2026-12-14 11:15:58"
+  "started": "2026-12-14 12:20:03"
 }
