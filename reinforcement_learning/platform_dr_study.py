@@ -354,10 +354,16 @@ def stage_summary(a) -> None:
     found = {hz: d for hz, d in found.items() if d is not None}
     if not found:
         raise SystemExit("no rig runs to summarise")
+    summarize_folders(found)
 
+
+def summarize_folders(found: dict) -> None:
+    """The summary tables for {rate: folder of fine-tune runs}: summarize_runs.py
+    and summarize_timings.py per folder, then one line per rate and platform.
+    disturbance_study.py prints its disturbed runs with this too."""
     table = []
     for hz, rig in found.items():
-        print(f"\n========== {hz} Hz: {rig.relative_to(HERE)} ==========")
+        print(f"\n========== {hz} Hz: {rig.relative_to(HERE)} ==========", flush=True)
         for script in ("summarize_runs.py", "summarize_timings.py"):
             subprocess.run([sys.executable, script, str(rig)], cwd=HERE)
         for plat in PLATFORMS:

@@ -34,15 +34,22 @@ rig:
                deterministic eval. Uses its own group (<group>_fixed).
                Default is fine-tuning, like the earlier disturbance runs:
                can each platform adapt to the disturbance?
+    --no-mirror is always passed: the magnet and the incline make the rig
+    asymmetric, so mirrored samples would describe the opposite disturbance
+    and cancel the adaptation. (The clean B<rate>_rig runs do mirror, which
+    is right for a symmetric rig.) --mirror turns it back on.
     After each learning run the real buffer is checked for pendulum angle
     jumps: a loose encoder (as on 11-14 Dec 2026) looks like a bad policy, and
     a magnet close to the pendulum's magnetic encoder could disturb it too.
 
 summary:
-    clean runs (B<rate>_rig, or --clean) and disturbed runs, per rate and
-    platform, over the first --compare-episodes episodes, so runs of different
-    length compare fairly. Return is per control step (an 8 s episode has 400
-    steps at 50 Hz and 800 at 100 Hz).
+    First the same tables as platform_dr_study.py summary, for the disturbed
+    runs (summarize_runs.py, summarize_timings.py, one line per rate and
+    platform). Then, unless --no-clean, clean runs (B<rate>_rig, or --clean)
+    next to disturbed runs, per rate and platform, over the first
+    --compare-episodes episodes, so runs of different length compare fairly.
+    Return is per control step (an 8 s episode has 400 steps at 50 Hz and 800
+    at 100 Hz).
 """
 from __future__ import annotations
 
@@ -104,6 +111,7 @@ def finetune_cmd(m: dict, a, extra: list[str]) -> list[str]:
             "--inference", m["platform"], "--checkpoint", "selected.zip",
             "--control-freq", str(m["hz"]), *study.FINETUNE_ARGS,
             *(["--bitstream", bitstream] if bitstream else []),
+            *([] if a.mirror else ["--no-mirror"]),
             *extra, "--episodes", str(a.episodes), *(["--no-learn"] if a.fixed else []),
             "--run-name", f"{m['group']}/{m['name']}"]
 
@@ -256,20 +264,30 @@ def stage_summary(a) -> int:
     n = a.compare_episodes or a.episodes
     # A clean run learns and explores; only its evals compare with a fixed policy.
     kind = "eval episodes only for the clean runs" if a.fixed else "train + eval"
-    rows, shown = [], 0
-    for hz in sorted(a.rates):
-        dist = find_group(group_name(a, hz))
+    groups = {hz: find_group(group_name(a, hz)) for hz in sorted(a.rates)}
+    for hz, d in groups.items():
+        if d is None:
+            print(f"[summary] {hz} Hz: no disturbed runs ({group_name(a, hz)} is not in "
+                  "runs/ or SIM_REAL/)")
+    found = {hz: d for hz, d in groups.items() if d is not None}
+    if not found:
+        raise SystemExit("no disturbed runs for --rates " + ",".join(map(str, a.rates)))
+    for hz, d in found.items():
+        texts = {read_json(f).get("disturbance") for f in d.glob("*/disturbance.json")}
+        print(f"{hz} Hz disturbance: "
+              f"{'; '.join(sorted(t for t in texts if t)) or '(not recorded)'}", flush=True)
+    study.summarize_folders(found)                # same tables as the clean study
+    if a.no_clean:
+        return 0
+
+    print("\n\n#################### clean vs disturbed ####################")
+    rows = []
+    for hz, dist in found.items():
         clean = find_group(a.clean) if a.clean else study.rig_dir(hz)
         print(f"\n========== {hz} Hz ==========")
-        if dist is None:
-            print(f"no disturbed runs: {group_name(a, hz)} is not in runs/ or SIM_REAL/")
-            continue
-        shown += 1
         if clean is None:
             print(f"note: no clean runs found ({a.clean or f'B{hz}_rig'}); "
                   "showing the disturbed runs only")
-        texts = {read_json(f).get("disturbance") for f in dist.glob("*/disturbance.json")}
-        print(f"Disturbance: {'; '.join(sorted(t for t in texts if t)) or '(not recorded)'}")
         print(f"Clean: {clean.relative_to(HERE) if clean else '-'}   "
               f"Disturbed: {dist.relative_to(HERE)}")
         print(f"First {n} episodes of every run ({kind}), mean +- std over runs\n")
@@ -305,8 +323,6 @@ def stage_summary(a) -> int:
                                                         else " +- " + format(sd, spec)))
                     print(f"  {plat:10s} {cond:10s} {len(stats):4d} "
                           + " ".join(f"{c:>14s}" for c in cells))
-    if not shown:
-        raise SystemExit("\nno disturbed runs for --rates " + ",".join(map(str, a.rates)))
     if a.out and rows:
         with open(a.out, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0]))
@@ -328,7 +344,10 @@ def main(argv=None) -> int:
                    help="[rig] the setup, in enough detail to repeat it: magnet "
                         "position and distance, incline angle and direction")
     p.add_argument("--fixed", action="store_true", help="no learning: test the policy as it is")
-    p.add_argument("--seeds", type=lambda s: [int(x) for x in s.split(",")], default=[0])
+    p.add_argument("--mirror", action="store_true",
+                   help="[rig] keep mirror augmentation (default: --no-mirror, the "
+                        "disturbed rig is not symmetric)")
+    p.add_argument("--seeds", type=lambda s: [int(x) for x in s.split(",")], default=[0, 1, 2])
     p.add_argument("--platforms", type=lambda s: s.split(","), default=list(study.PLATFORMS))
     p.add_argument("--repeats", type=int, default=1, help="runs per model")
     p.add_argument("--episodes", type=int, default=EPISODES)
@@ -337,6 +356,8 @@ def main(argv=None) -> int:
     p.add_argument("--group", default=GROUP,
                    help="name of this setup: runs go to runs/B<rate>_<group>/ "
                         "(default: B<rate>_disturbance)")
+    p.add_argument("--no-clean", action="store_true",
+                   help="[summary] show only the disturbed runs, no clean comparison")
     p.add_argument("--clean", default=None,
                    help="[summary] undisturbed runs: folder, or group in runs/ or "
                         "SIM_REAL/ (default: B<rate>_rig)")
