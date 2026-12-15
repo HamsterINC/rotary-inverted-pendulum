@@ -88,6 +88,16 @@ def finished(run: Path, episodes: int) -> bool:
     return read_json(run / "run_summary.json").get("episodes", 0) >= episodes
 
 
+def model_kind(a) -> str:
+    return "nodr" if a.nodr else "dr"
+
+
+def model_run(a, plat: str, seed: int, hz: int) -> str:
+    """--nodr: one model per seed without timing DR, run on every platform;
+    otherwise each platform's own model, trained with that platform's timing."""
+    return f"B{hz}_nodr_s{seed}" if a.nodr else f"B{hz}_{plat}_s{seed}"
+
+
 def run_plan(a) -> list[dict]:
     """All 50 Hz runs first, then 100 Hz; within a rate the platform order
     rotates per seed and repeat."""
@@ -100,7 +110,8 @@ def run_plan(a) -> list[dict]:
                     plan.append({"platform": plat, "seed": seed, "repeat": rep, "hz": hz,
                                  "group": group_name(a, hz),
                                  "name": f"{plat}_s{seed}_r{rep}",
-                                 "source": f"Training/runs/B{hz}_{plat}_s{seed}"})
+                                 "model": model_kind(a),
+                                 "source": f"Training/runs/{model_run(a, plat, seed, hz)}"})
     return plan
 
 
@@ -165,13 +176,20 @@ def stage_rig(a, extra: list[str]) -> int:
             problems.append(f"{src}: trained at {run_hz(HERE / src, 0.0):g} Hz, not {hz} Hz")
     for group in sorted({m["group"] for m in plan}):
         for f in sorted((HERE / "runs" / group).glob("*/disturbance.json")):
-            other = read_json(f).get("disturbance")
+            info = read_json(f)
+            other = info.get("disturbance")
             if other != a.disturbance:
                 problems.append(f"runs/{group} already holds runs with disturbance '{other}' "
                                 "(use the same text, or another --group)")
                 break
+            if info.get("model", "dr") != model_kind(a):
+                problems.append(f"runs/{group} already holds runs of the "
+                                f"{info.get('model', 'dr')} models (use another --group)")
+                break
     if problems:
-        hint = ("\n(missing models: run platform_dr_study.py select on the PC, then pull)"
+        hint = ("\n(missing models: run platform_dr_study.py "
+                + ("all --nodr --rates 100" if a.nodr else "select")
+                + " on the PC, then pull)"
                 if any("selected.zip" in x for x in problems) else "")
         raise SystemExit("cannot start:\n  " + "\n  ".join(problems) + hint)
 
@@ -187,6 +205,7 @@ def stage_rig(a, extra: list[str]) -> int:
             print(f"{tag}: unfinished folder moved to {stale.name}")
             out.rename(stale)
         print(f"\n{tag}: next platform is {m['platform'].upper()} at {m['hz']} Hz, "
+              f"model {m['source'].split('/')[-1]}, "
               f"{a.episodes} episodes, {'fixed policy' if a.fixed else 'fine-tuning'}")
         print(f"    disturbance: {a.disturbance}")
         try:
@@ -283,10 +302,12 @@ def stage_summary(a) -> int:
     print("\n\n#################### clean vs disturbed ####################")
     rows = []
     for hz, dist in found.items():
-        clean = find_group(a.clean) if a.clean else study.rig_dir(hz)
+        clean = (find_group(a.clean) if a.clean else
+                 find_group(f"B{hz}_clean_no_dr") if a.nodr else study.rig_dir(hz))
         print(f"\n========== {hz} Hz ==========")
         if clean is None:
-            print(f"note: no clean runs found ({a.clean or f'B{hz}_rig'}); "
+            print(f"note: no clean runs found "
+                  f"({a.clean or (f'B{hz}_clean_no_dr' if a.nodr else f'B{hz}_rig')}); "
                   "showing the disturbed runs only")
         print(f"Clean: {study.rel(clean) if clean else '-'}   "
               f"Disturbed: {study.rel(dist)}")
@@ -343,6 +364,11 @@ def main(argv=None) -> int:
     p.add_argument("--disturbance", default=None,
                    help="[rig] the setup, in enough detail to repeat it: magnet "
                         "position and distance, incline angle and direction")
+    p.add_argument("--nodr", action="store_true",
+                   help="run the models trained without timing DR "
+                        "(Training/runs/B<rate>_nodr_s<seed>, the same model on every "
+                        "platform) instead of each platform's own model; use its own "
+                        "--group. [summary] clean default: B<rate>_clean_no_dr")
     p.add_argument("--fixed", action="store_true", help="no learning: test the policy as it is")
     p.add_argument("--mirror", action="store_true",
                    help="[rig] keep mirror augmentation (default: --no-mirror, the "
