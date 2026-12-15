@@ -1,0 +1,9 @@
+{
+  "inference": "pl",
+  "weight_sync": "continuous",
+  "episodes": 0,
+  "real_transitions": 0,
+  "grad_steps_total": 0,
+  "grad_per_transition": NaN,
+  "rig_minutes": 0.0015372834833518331
+}
