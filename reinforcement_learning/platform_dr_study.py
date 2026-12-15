@@ -28,8 +28,9 @@ where it stopped):
              so slow rig drift does not favour one platform. The 100 Hz models
              (B100_*) run with --rates 100, or after the 50 Hz ones with
              --rates 50,100 -> runs/B100_rig/.
-    summary  summarize_runs.py + summarize_timings.py on runs/B50_rig, and
-             one line per platform: mean ± std over seeds.
+    summary  summarize_runs.py + summarize_timings.py on runs/B<rate>_rig (or
+             SIM_REAL/B<rate>_rig) for every --rates, then one line per rate
+             and platform: mean ± std over seeds.
 
 The training/finetune runs need the trained run folders on the board (commit
 and pull them, as for any other run).
@@ -62,7 +63,6 @@ TRAIN_RUNS = HERE / "Training" / "runs"
 STUDY = HERE / "B50_study"
 MANIFEST = STUDY / "manifest.json"
 RIG_GROUP = "B50_rig"                      # finetune_async: runs/B50_rig/<name>
-RIG_RUNS = HERE / "runs" / RIG_GROUP
 
 CONTROL_FREQ = 50.0
 PLATFORMS = ("pl", "baremetal", "cpu")      # finetune_async --inference
@@ -333,34 +333,55 @@ def stage_rig(a, extra: list[str]) -> int:
 
 
 # --------------------------------------------------------------------------- summary
-def stage_summary(a) -> None:
-    if not RIG_RUNS.exists():
-        raise SystemExit(f"no rig runs in {RIG_RUNS}")
-    for script in ("summarize_runs.py", "summarize_timings.py"):
-        subprocess.run([sys.executable, script, str(RIG_RUNS)], cwd=HERE)
-    print("\nPer platform, eval episodes, mean +- std over seeds "
-          "(each seed = one fine-tune run):")
-    print(f"  {'platform':10s} {'runs':>4s} {'return':>16s} {'upright %':>14s}")
-    for plat in PLATFORMS:
-        per_run = []
-        for d in sorted(RIG_RUNS.glob(f"{plat}_s*")):
-            f = d / "metrics.csv"
-            if not f.exists() or "_incomplete_" in d.name:
-                continue
-            with open(f, newline="") as fh:
-                ev = [r for r in csv.DictReader(fh) if r.get("mode") == "eval"]
-            if ev:
-                per_run.append((sum(float(r["return"]) for r in ev) / len(ev),
-                                100 * sum(float(r["frac_upright"]) for r in ev) / len(ev)))
-        if not per_run:
-            continue
+def rig_dir(hz: int) -> Path | None:
+    """runs/B<hz>_rig on the board; SIM_REAL/B<hz>_rig where results are kept after."""
+    for root in (HERE / "runs", HERE / "SIM_REAL"):
+        if (root / f"B{hz}_rig").is_dir():
+            return root / f"B{hz}_rig"
+    return None
 
-        def ms(v):
-            m = sum(v) / len(v)
-            s = math.sqrt(sum((x - m) ** 2 for x in v) / (len(v) - 1)) if len(v) > 1 else 0.0
-            return m, s
-        (rm, rs), (um, us) = ms([r for r, _ in per_run]), ms([u for _, u in per_run])
-        print(f"  {plat:10s} {len(per_run):4d} {rm:9.0f} +- {rs:5.0f} {um:8.1f} +- {us:4.1f}")
+
+def _ms(v: list[float]) -> tuple[float, float]:
+    m = sum(v) / len(v)
+    return m, (math.sqrt(sum((x - m) ** 2 for x in v) / (len(v) - 1)) if len(v) > 1 else 0.0)
+
+
+def stage_summary(a) -> None:
+    found = {hz: rig_dir(hz) for hz in sorted(a.rates)}
+    for hz, d in found.items():
+        if d is None:
+            print(f"[summary] {hz} Hz: no runs (looked for runs/B{hz}_rig and SIM_REAL/B{hz}_rig)")
+    found = {hz: d for hz, d in found.items() if d is not None}
+    if not found:
+        raise SystemExit("no rig runs to summarise")
+
+    table = []
+    for hz, rig in found.items():
+        print(f"\n========== {hz} Hz: {rig.relative_to(HERE)} ==========")
+        for script in ("summarize_runs.py", "summarize_timings.py"):
+            subprocess.run([sys.executable, script, str(rig)], cwd=HERE)
+        for plat in PLATFORMS:
+            per_run = []
+            for d in sorted(rig.glob(f"{plat}_s*")):
+                f = d / "metrics.csv"
+                if not f.exists() or "_incomplete_" in d.name:
+                    continue
+                with open(f, newline="") as fh:
+                    ev = [r for r in csv.DictReader(fh) if r.get("mode") == "eval"]
+                if ev:
+                    n = sum(float(r["n_steps"]) for r in ev)   # 100 Hz: twice the steps
+                    per_run.append((sum(float(r["return"]) for r in ev) / n,
+                                    100 * sum(float(r["frac_upright"]) for r in ev) / len(ev)))
+            if per_run:
+                table.append((hz, plat, len(per_run), _ms([r for r, _ in per_run]),
+                              _ms([u for _, u in per_run])))
+
+    print("\nPer rate and platform, eval episodes, mean +- std over seeds "
+          "(each seed = one fine-tune run).\nReturn per control step, so 50 and 100 Hz "
+          "compare (an 8 s episode has 400 or 800 steps).")
+    print(f"  {'rate':>6s} {'platform':10s} {'runs':>4s} {'return/step':>16s} {'upright %':>14s}")
+    for hz, plat, n, (rm, rs), (um, us) in table:
+        print(f"  {hz:4d}Hz {plat:10s} {n:4d} {rm:8.2f} +- {rs:5.2f} {um:8.1f} +- {us:4.1f}")
 
 
 # --------------------------------------------------------------------------- main
@@ -375,7 +396,7 @@ def main(argv=None) -> int:
     p.add_argument("--checkpoint-freq", type=int, default=20_000,
                    help="checkpoint (= selection candidate) and periodic eval interval")
     p.add_argument("--rates", type=lambda s: [int(x) for x in s.split(",")], default=[50],
-                   help="[rig] which models: 50 (default), 100, or 50,100 (50 Hz first)")
+                   help="[rig, summary] which models: 50 (default), 100, or 50,100 (50 Hz first)")
     p.add_argument("--select-episodes", type=int, default=50)
     p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1),
                    help="processes for the select stage")

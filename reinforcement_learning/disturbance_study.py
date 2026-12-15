@@ -5,13 +5,17 @@ disturbance on the rig. Compare the result with the clean runs.
 Run from reinforcement_learning/:
 
     python disturbance_study.py show                                 # print the runs, start nothing
-    python disturbance_study.py rig --disturbance "what you do"      # board: all platforms, seed 0
+    python disturbance_study.py rig --disturbance "magnet at ..., base inclined ... deg"
     python disturbance_study.py summary                              # either: clean vs disturbed
 
-The disturbance is applied BY HAND. Before every run the script says which
-platform is next and waits for Enter, so set it up (or be ready to apply it)
-the same way each time. The --disturbance text is saved with every run; the
-script refuses to mix two different texts in one --group.
+The disturbance is a fixed change to the rig that stays for the whole run:
+a magnet attached to the arm and the base on an incline. Set it up before the
+first run and leave it untouched; before every run the script says which
+platform is next and waits for Enter, so you can check the magnet and the
+incline are still exactly as described. Describe both precisely in
+--disturbance (magnet position on the arm, distance, incline angle and
+direction): the text is saved with every run, and the script refuses to mix
+two different texts in one --group. A second setup gets its own --group.
 
 rig:
     finetune_async.py on Training/runs/B50_<platform>_s<seed>/selected.zip,
@@ -25,7 +29,8 @@ rig:
                Default is fine-tuning, like the earlier disturbance runs:
                can each platform adapt to the disturbance?
     After each learning run the real buffer is checked for pendulum angle
-    jumps (a loose encoder, as on 11-14 Dec 2026, looks like a bad policy).
+    jumps: a loose encoder (as on 11-14 Dec 2026) looks like a bad policy, and
+    a magnet close to the pendulum's magnetic encoder could disturb it too.
 
 summary:
     clean runs (--clean) and disturbed runs, per platform, over the first
@@ -103,7 +108,7 @@ def run_child(cmd: list[str]) -> tuple[int, bool]:
 
 def angle_jumps(run: Path):
     """(jumps, ticks): pendulum angle changes that the measured velocity cannot
-    explain. A push moves both, so it does not count. None without a buffer."""
+    explain (an external force moves both, so it does not count). None without a buffer."""
     import numpy as np
     buf = run / "real_buffer"
     if not (buf / "observations.npy").exists():
@@ -151,7 +156,7 @@ def stage_rig(a, extra: list[str]) -> int:
               f"{a.episodes} episodes, {'fixed policy' if a.fixed else 'fine-tuning'}")
         print(f"    disturbance: {a.disturbance}")
         try:
-            input("    Ready? Enter = start, Ctrl-C = stop here ")
+            input("    Magnet and incline as described? Enter = start, Ctrl-C = stop here ")
         except (KeyboardInterrupt, EOFError):
             print("\nStopped. Run the same command again to continue.")
             return 1
@@ -277,7 +282,8 @@ def main(argv=None) -> int:
                                 allow_abbrev=False)
     p.add_argument("stage", choices=("show", "rig", "summary"))
     p.add_argument("--disturbance", default=None,
-                   help="[rig] what you do to the rig, in enough detail to repeat it")
+                   help="[rig] the setup, in enough detail to repeat it: magnet "
+                        "position and distance, incline angle and direction")
     p.add_argument("--fixed", action="store_true", help="no learning: test the policy as it is")
     p.add_argument("--seeds", type=lambda s: [int(x) for x in s.split(",")], default=[0])
     p.add_argument("--platforms", type=lambda s: s.split(","), default=list(study.PLATFORMS))
@@ -296,7 +302,7 @@ def main(argv=None) -> int:
     if extra and a.stage == "summary":
         p.error(f"unrecognised arguments {extra}")
     if a.stage == "rig" and not (a.disturbance or "").strip():
-        p.error('rig needs --disturbance "what you do to the rig"')
+        p.error('rig needs --disturbance "magnet position, incline angle and direction"')
     if a.stage == "show":
         for m in run_plan(a):
             print(f"{m['name']}: python {' '.join(finetune_cmd(m, a, extra)[1:])}")
