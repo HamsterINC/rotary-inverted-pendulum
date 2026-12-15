@@ -224,7 +224,7 @@ def stage_rig(a, extra: list[str]) -> int:
 def find_group(name: str):
     for p in (Path(name), HERE / name, *(r / name for r in RUN_ROOTS)):
         if p.is_dir():
-            return p
+            return p.resolve()
     return None
 
 
@@ -288,8 +288,8 @@ def stage_summary(a) -> int:
         if clean is None:
             print(f"note: no clean runs found ({a.clean or f'B{hz}_rig'}); "
                   "showing the disturbed runs only")
-        print(f"Clean: {clean.relative_to(HERE) if clean else '-'}   "
-              f"Disturbed: {dist.relative_to(HERE)}")
+        print(f"Clean: {study.rel(clean) if clean else '-'}   "
+              f"Disturbed: {study.rel(dist)}")
         print(f"First {n} episodes of every run ({kind}), mean +- std over runs\n")
         print(f"  {'platform':10s} {'condition':10s} {'runs':>4s} {'upright %':>14s} "
               f"{'held %':>14s} {'worst 5 eps %':>14s} {'return/step':>14s}")
