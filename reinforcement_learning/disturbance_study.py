@@ -8,6 +8,11 @@ Run from reinforcement_learning/:
     python disturbance_study.py rig --disturbance "magnet at ..., base inclined ... deg"
     python disturbance_study.py summary                              # either: clean vs disturbed
 
+--rates picks the models, as in platform_dr_study.py: 50 (default), 100, or
+50,100 (all 50 Hz runs first). Each rate has its own folders:
+B<rate>_<platform>_s<seed>/selected.zip -> runs/B<rate>_disturbance/, compared
+with the clean runs in B<rate>_rig/.
+
 The disturbance is a fixed change to the rig that stays for the whole run:
 a magnet attached to the arm and the base on an incline. Set it up before the
 first run and leave it untouched; before every run the script says which
@@ -18,8 +23,9 @@ direction): the text is saved with every run, and the script refuses to mix
 two different texts in one --group. A second setup gets its own --group.
 
 rig:
-    finetune_async.py on Training/runs/B50_<platform>_s<seed>/selected.zip,
-    -> runs/<group>/<platform>_s<seed>_r<repeat>/
+    finetune_async.py on Training/runs/B<rate>_<platform>_s<seed>/selected.zip,
+    -> runs/B<rate>_<group>/<platform>_s<seed>_r<repeat>/ (PL at 100 Hz loads
+    the 100 Hz bitstream)
     The platform order rotates per seed and repeat, so slow rig drift does not
     favour one platform. Finished runs are skipped; a run with too few episodes
     (Ctrl-C, crash) is moved aside and done again. Extra arguments go to
@@ -33,8 +39,10 @@ rig:
     a magnet close to the pendulum's magnetic encoder could disturb it too.
 
 summary:
-    clean runs (--clean) and disturbed runs, per platform, over the first
-    --compare-episodes episodes, so runs of different length compare fairly.
+    clean runs (B<rate>_rig, or --clean) and disturbed runs, per rate and
+    platform, over the first --compare-episodes episodes, so runs of different
+    length compare fairly. Return is per control step (an 8 s episode has 400
+    steps at 50 Hz and 800 at 100 Hz).
 """
 from __future__ import annotations
 
@@ -52,7 +60,7 @@ from pathlib import Path
 import platform_dr_study as study
 
 HERE = Path(__file__).resolve().parent
-GROUP = "B50_disturbance"
+GROUP = "disturbance"               # -> runs/B<rate>_disturbance
 # run folders are written to runs/ on the board and sometimes moved afterwards
 RUN_ROOTS = (HERE / "runs", HERE / "SIM_REAL")
 EPISODES = 30                       # = the clean runs (platform_dr_study.FINETUNE_ARGS)
@@ -60,8 +68,8 @@ JUMP_RAD = 0.5                      # angle change not explained by the velocity
 
 
 # --------------------------------------------------------------------------- helpers
-def group_name(a) -> str:
-    return a.group + ("_fixed" if a.fixed else "")
+def group_name(a, hz: int) -> str:
+    return f"B{hz}_{a.group}" + ("_fixed" if a.fixed else "")
 
 
 def read_json(path: Path) -> dict:
@@ -74,24 +82,34 @@ def finished(run: Path, episodes: int) -> bool:
 
 
 def run_plan(a) -> list[dict]:
+    """All 50 Hz runs first, then 100 Hz; within a rate the platform order
+    rotates per seed and repeat."""
     plan = []
-    for rep in range(a.repeats):
-        for seed in a.seeds:
-            k = (seed + rep) % len(a.platforms)
-            for plat in a.platforms[k:] + a.platforms[:k]:
-                plan.append({"platform": plat, "seed": seed, "repeat": rep,
-                             "name": f"{plat}_s{seed}_r{rep}",
-                             "source": f"Training/runs/{study.run_name(plat, seed)}"})
+    for hz in sorted(a.rates):
+        for rep in range(a.repeats):
+            for seed in a.seeds:
+                k = (seed + rep) % len(a.platforms)
+                for plat in a.platforms[k:] + a.platforms[:k]:
+                    plan.append({"platform": plat, "seed": seed, "repeat": rep, "hz": hz,
+                                 "group": group_name(a, hz),
+                                 "name": f"{plat}_s{seed}_r{rep}",
+                                 "source": f"Training/runs/B{hz}_{plat}_s{seed}"})
     return plan
 
 
 def finetune_cmd(m: dict, a, extra: list[str]) -> list[str]:
+    bitstream = study.PL_BITSTREAM.get(m["hz"]) if m["platform"] == "pl" else None
     # study.FINETUNE_ARGS first: argparse keeps the last value of a repeated flag
     return [sys.executable, "finetune_async.py", m["source"],
             "--inference", m["platform"], "--checkpoint", "selected.zip",
-            "--control-freq", f"{study.CONTROL_FREQ:g}", *study.FINETUNE_ARGS,
+            "--control-freq", str(m["hz"]), *study.FINETUNE_ARGS,
+            *(["--bitstream", bitstream] if bitstream else []),
             *extra, "--episodes", str(a.episodes), *(["--no-learn"] if a.fixed else []),
-            "--run-name", f"{group_name(a)}/{m['name']}"]
+            "--run-name", f"{m['group']}/{m['name']}"]
+
+
+def run_hz(run: Path, default: float = 50.0) -> float:
+    return float(read_json(run / "config.json").get("control_freq_hz") or default)
 
 
 def run_child(cmd: list[str]) -> tuple[int, bool]:
@@ -121,7 +139,7 @@ def angle_jumps(run: Path):
     if len(o) > 1 and len(o) % 2 == 0 and np.allclose(o[0::2, [0, 1, 3, 4]],
                                                       -o[1::2, [0, 1, 3, 4]], atol=1e-4):
         o, n = o[::2], n[::2]           # mirror augmentation stores every sample twice
-    dt = 1.0 / study.CONTROL_FREQ
+    dt = 1.0 / run_hz(run)
     d = np.arctan2(n[:, 1], n[:, 2]) - np.arctan2(o[:, 1], o[:, 2])
     e = d - dt * 0.5 * (o[:, 4] + n[:, 4])
     e = (e + np.pi) % (2 * np.pi) - np.pi
@@ -131,20 +149,28 @@ def angle_jumps(run: Path):
 # --------------------------------------------------------------------------- rig
 def stage_rig(a, extra: list[str]) -> int:
     plan = run_plan(a)
-    missing = [m["source"] for m in plan if not (HERE / m["source"] / "selected.zip").exists()]
-    if missing:
-        raise SystemExit("no selected.zip in: " + ", ".join(sorted(set(missing)))
-                         + "\n(run platform_dr_study.py select on the PC, then pull)")
-    root = HERE / "runs" / group_name(a)
-    for f in sorted(root.glob("*/disturbance.json")):
-        other = read_json(f).get("disturbance")
-        if other != a.disturbance:
-            raise SystemExit(f"{root.name} already holds runs with disturbance '{other}'.\n"
-                             "Use the same text, or another --group for a new disturbance.")
+    problems = []                        # check everything before the motor moves
+    for src, hz in sorted({(m["source"], m["hz"]) for m in plan}):
+        if not (HERE / src / "selected.zip").exists():
+            problems.append(f"{src}: no selected.zip")
+        elif run_hz(HERE / src, default=0.0) != hz:
+            problems.append(f"{src}: trained at {run_hz(HERE / src, 0.0):g} Hz, not {hz} Hz")
+    for group in sorted({m["group"] for m in plan}):
+        for f in sorted((HERE / "runs" / group).glob("*/disturbance.json")):
+            other = read_json(f).get("disturbance")
+            if other != a.disturbance:
+                problems.append(f"runs/{group} already holds runs with disturbance '{other}' "
+                                "(use the same text, or another --group)")
+                break
+    if problems:
+        hint = ("\n(missing models: run platform_dr_study.py select on the PC, then pull)"
+                if any("selected.zip" in x for x in problems) else "")
+        raise SystemExit("cannot start:\n  " + "\n  ".join(problems) + hint)
 
     failed = []
     for i, m in enumerate(plan):
-        out, tag = root / m["name"], f"[{i + 1}/{len(plan)}] {m['name']}"
+        label = f"{m['group']}/{m['name']}"
+        out, tag = HERE / "runs" / label, f"[{i + 1}/{len(plan)}] {label}"
         if finished(out, a.episodes):
             print(f"{tag}: done, skipping")
             continue
@@ -152,7 +178,7 @@ def stage_rig(a, extra: list[str]) -> int:
             stale = out.with_name(f"{m['name']}_incomplete_{time.strftime('%Y%m%d_%H%M%S')}")
             print(f"{tag}: unfinished folder moved to {stale.name}")
             out.rename(stale)
-        print(f"\n{tag}: next platform is {m['platform'].upper()}, "
+        print(f"\n{tag}: next platform is {m['platform'].upper()} at {m['hz']} Hz, "
               f"{a.episodes} episodes, {'fixed policy' if a.fixed else 'fine-tuning'}")
         print(f"    disturbance: {a.disturbance}")
         try:
@@ -178,10 +204,11 @@ def stage_rig(a, extra: list[str]) -> int:
             return 1
         if code != 0 or not finished(out, a.episodes):
             print(f"{tag}: FAILED or too few episodes (run the same command to retry)")
-            failed.append(m["name"])
+            failed.append(label)
+    rates = "" if a.rates == [50] else " --rates " + ",".join(map(str, sorted(a.rates)))
     print(f"\nFailed: {', '.join(failed)}" if failed else
           "\nAll runs done. Next: python disturbance_study.py summary"
-          + (" --fixed" if a.fixed else ""))
+          + (" --fixed" if a.fixed else "") + rates)
     return 1 if failed else 0
 
 
@@ -213,8 +240,10 @@ def run_stats(run: Path, n_eps: int, evals_only: bool):
     return {"upright": 100 * sum(up) / len(up),
             "held": 100 * sum(r["balanced"] == "1" and r["dropped"] == "0"
                               for r in rows) / len(rows),
-            "return": sum(num(r["return"]) for r in rows) / len(rows),
-            "worst5": 100 * min(sum(up[i:i + k]) / k for i in range(len(up) - k + 1))}
+            "worst5": 100 * min(sum(up[i:i + k]) / k for i in range(len(up) - k + 1)),
+            # per control step: 50 and 100 Hz episodes have 400 and 800 steps
+            "return_step": (sum(num(r["return"]) for r in rows)
+                            / sum(num(r["n_steps"]) for r in rows))}
 
 
 def mean_std(v: list[float]) -> tuple[float, float]:
@@ -224,46 +253,60 @@ def mean_std(v: list[float]) -> tuple[float, float]:
 
 
 def stage_summary(a) -> int:
-    dist, clean = find_group(group_name(a)), find_group(a.clean)
-    if dist is None:
-        raise SystemExit(f"no disturbed runs: {group_name(a)} is not in runs/ or SIM_REAL/")
-    if clean is None:
-        print(f"note: no clean runs found ({a.clean}); showing the disturbed runs only")
     n = a.compare_episodes or a.episodes
-    texts = {read_json(f).get("disturbance") for f in dist.glob("*/disturbance.json")}
-    print(f"Disturbance: {'; '.join(sorted(t for t in texts if t)) or '(not recorded)'}")
     # A clean run learns and explores; only its evals compare with a fixed policy.
     kind = "eval episodes only for the clean runs" if a.fixed else "train + eval"
-    print(f"First {n} episodes of every run ({kind}), mean +- std over runs\n")
-    print(f"  {'platform':10s} {'condition':10s} {'runs':>4s} {'upright %':>14s} "
-          f"{'held %':>14s} {'worst 5 eps %':>14s} {'return':>14s}")
-    rows = []
-    for plat in study.PLATFORMS:
-        for cond, folder in (("clean", clean), ("disturbed", dist)):
-            stats = []
-            for run in sorted(folder.glob(f"{plat}_s*")) if folder else []:
-                if "_incomplete_" in run.name or not (run / "metrics.csv").exists():
-                    continue
-                s = run_stats(run, n, evals_only=a.fixed and cond == "clean")
-                if s is None:
-                    print(f"  ({cond} {run.name}: fewer than {n} episodes, left out)")
-                    continue
-                j = angle_jumps(run)
-                if j and j[0]:
-                    print(f"  WARNING {cond} {run.name}: {j[0]} pendulum angle jumps "
-                          "(encoder fault?)")
-                stats.append(s)
-                rows.append({"platform": plat, "condition": cond, "run": run.name,
-                             "episodes": n, **s, "angle_jumps": j[0] if j else ""})
-            if stats:
-                cells = []
-                for key, spec in (("upright", ".1f"), ("held", ".1f"),
-                                  ("worst5", ".1f"), ("return", ".0f")):
-                    m, sd = mean_std([s[key] for s in stats])
-                    cells.append(format(m, spec) + ("" if math.isnan(sd)
-                                                    else " +- " + format(sd, spec)))
-                print(f"  {plat:10s} {cond:10s} {len(stats):4d} "
-                      + " ".join(f"{c:>14s}" for c in cells))
+    rows, shown = [], 0
+    for hz in sorted(a.rates):
+        dist = find_group(group_name(a, hz))
+        clean = find_group(a.clean) if a.clean else study.rig_dir(hz)
+        print(f"\n========== {hz} Hz ==========")
+        if dist is None:
+            print(f"no disturbed runs: {group_name(a, hz)} is not in runs/ or SIM_REAL/")
+            continue
+        shown += 1
+        if clean is None:
+            print(f"note: no clean runs found ({a.clean or f'B{hz}_rig'}); "
+                  "showing the disturbed runs only")
+        texts = {read_json(f).get("disturbance") for f in dist.glob("*/disturbance.json")}
+        print(f"Disturbance: {'; '.join(sorted(t for t in texts if t)) or '(not recorded)'}")
+        print(f"Clean: {clean.relative_to(HERE) if clean else '-'}   "
+              f"Disturbed: {dist.relative_to(HERE)}")
+        print(f"First {n} episodes of every run ({kind}), mean +- std over runs\n")
+        print(f"  {'platform':10s} {'condition':10s} {'runs':>4s} {'upright %':>14s} "
+              f"{'held %':>14s} {'worst 5 eps %':>14s} {'return/step':>14s}")
+        for plat in study.PLATFORMS:
+            for cond, folder in (("clean", clean), ("disturbed", dist)):
+                stats = []
+                for run in sorted(folder.glob(f"{plat}_s*")) if folder else []:
+                    if "_incomplete_" in run.name or not (run / "metrics.csv").exists():
+                        continue
+                    if run_hz(run, default=0.0) not in (0.0, hz):
+                        print(f"  ({cond} {run.name}: ran at {run_hz(run):g} Hz, left out)")
+                        continue
+                    s = run_stats(run, n, evals_only=a.fixed and cond == "clean")
+                    if s is None:
+                        print(f"  ({cond} {run.name}: fewer than {n} episodes, left out)")
+                        continue
+                    j = angle_jumps(run)
+                    if j and j[0]:
+                        print(f"  WARNING {cond} {run.name}: {j[0]} pendulum angle jumps "
+                              "(encoder fault?)")
+                    stats.append(s)
+                    rows.append({"rate_hz": hz, "platform": plat, "condition": cond,
+                                 "run": run.name, "episodes": n, **s,
+                                 "angle_jumps": j[0] if j else ""})
+                if stats:
+                    cells = []
+                    for key, spec in (("upright", ".1f"), ("held", ".1f"),
+                                      ("worst5", ".1f"), ("return_step", ".2f")):
+                        m, sd = mean_std([s[key] for s in stats])
+                        cells.append(format(m, spec) + ("" if math.isnan(sd)
+                                                        else " +- " + format(sd, spec)))
+                    print(f"  {plat:10s} {cond:10s} {len(stats):4d} "
+                          + " ".join(f"{c:>14s}" for c in cells))
+    if not shown:
+        raise SystemExit("\nno disturbed runs for --rates " + ",".join(map(str, a.rates)))
     if a.out and rows:
         with open(a.out, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0]))
@@ -289,9 +332,14 @@ def main(argv=None) -> int:
     p.add_argument("--platforms", type=lambda s: s.split(","), default=list(study.PLATFORMS))
     p.add_argument("--repeats", type=int, default=1, help="runs per model")
     p.add_argument("--episodes", type=int, default=EPISODES)
-    p.add_argument("--group", default=GROUP, help="output folder under runs/")
-    p.add_argument("--clean", default=study.RIG_GROUP,
-                   help="[summary] undisturbed runs: folder, or group in runs/ or SIM_REAL/")
+    p.add_argument("--rates", type=lambda s: [int(x) for x in s.split(",")], default=[50],
+                   help="which models: 50 (default), 100, or 50,100 (50 Hz first)")
+    p.add_argument("--group", default=GROUP,
+                   help="name of this setup: runs go to runs/B<rate>_<group>/ "
+                        "(default: B<rate>_disturbance)")
+    p.add_argument("--clean", default=None,
+                   help="[summary] undisturbed runs: folder, or group in runs/ or "
+                        "SIM_REAL/ (default: B<rate>_rig)")
     p.add_argument("--compare-episodes", type=int, default=None,
                    help="[summary] episodes used per run (default: --episodes)")
     p.add_argument("--out", type=Path, default=None, help="[summary] also write a CSV")
@@ -299,6 +347,8 @@ def main(argv=None) -> int:
     bad = [x for x in a.platforms if x not in study.PLATFORMS]
     if bad:
         p.error(f"unknown platform(s) {bad}; choose from {study.PLATFORMS}")
+    if not a.rates or set(a.rates) - {50, 100}:
+        p.error("--rates takes 50, 100 or 50,100")
     if extra and a.stage == "summary":
         p.error(f"unrecognised arguments {extra}")
     if a.stage == "rig" and not (a.disturbance or "").strip():
