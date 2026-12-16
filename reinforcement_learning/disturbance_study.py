@@ -88,14 +88,19 @@ def finished(run: Path, episodes: int) -> bool:
     return read_json(run / "run_summary.json").get("episodes", 0) >= episodes
 
 
+CLEAN_GROUP = {"dr": "B{hz}_rig", "nodr": "B{hz}_clean_no_dr", "naive": "B{hz}_clean_naive"}
+
+
 def model_kind(a) -> str:
-    return "nodr" if a.nodr else "dr"
+    return "naive" if a.naive else "nodr" if a.nodr else "dr"
 
 
 def model_run(a, plat: str, seed: int, hz: int) -> str:
-    """--nodr: one model per seed without timing DR, run on every platform;
-    otherwise each platform's own model, trained with that platform's timing."""
-    return f"B{hz}_nodr_s{seed}" if a.nodr else f"B{hz}_{plat}_s{seed}"
+    """--nodr / --naive: one model per seed without timing DR (--naive: also no
+    observation-staleness randomisation), run on every platform; otherwise each
+    platform's own model, trained with that platform's timing."""
+    kind = model_kind(a)
+    return f"B{hz}_{kind}_s{seed}" if kind != "dr" else f"B{hz}_{plat}_s{seed}"
 
 
 def run_plan(a) -> list[dict]:
@@ -188,7 +193,7 @@ def stage_rig(a, extra: list[str]) -> int:
                 break
     if problems:
         hint = ("\n(missing models: run platform_dr_study.py "
-                + ("all --nodr --rates 100" if a.nodr else "select")
+                + (f"all --{model_kind(a)} --rates 100" if model_kind(a) != "dr" else "select")
                 + " on the PC, then pull)"
                 if any("selected.zip" in x for x in problems) else "")
         raise SystemExit("cannot start:\n  " + "\n  ".join(problems) + hint)
@@ -303,11 +308,12 @@ def stage_summary(a) -> int:
     rows = []
     for hz, dist in found.items():
         clean = (find_group(a.clean) if a.clean else
-                 find_group(f"B{hz}_clean_no_dr") if a.nodr else study.rig_dir(hz))
+                 find_group(CLEAN_GROUP[model_kind(a)].format(hz=hz))
+                 if model_kind(a) != "dr" else study.rig_dir(hz))
         print(f"\n========== {hz} Hz ==========")
         if clean is None:
             print(f"note: no clean runs found "
-                  f"({a.clean or (f'B{hz}_clean_no_dr' if a.nodr else f'B{hz}_rig')}); "
+                  f"({a.clean or CLEAN_GROUP[model_kind(a)].format(hz=hz)}); "
                   "showing the disturbed runs only")
         print(f"Clean: {study.rel(clean) if clean else '-'}   "
               f"Disturbed: {study.rel(dist)}")
@@ -369,6 +375,11 @@ def main(argv=None) -> int:
                         "(Training/runs/B<rate>_nodr_s<seed>, the same model on every "
                         "platform) instead of each platform's own model; use its own "
                         "--group. [summary] clean default: B<rate>_clean_no_dr")
+    p.add_argument("--naive", action="store_true",
+                   help="like --nodr, but the fully timing-naive models "
+                        "(Training/runs/B<rate>_naive_s<seed>: no timing DR and fixed "
+                        "observation staleness); use its own --group. [summary] clean "
+                        "default: B<rate>_clean_naive")
     p.add_argument("--fixed", action="store_true", help="no learning: test the policy as it is")
     p.add_argument("--mirror", action="store_true",
                    help="[rig] keep mirror augmentation (default: --no-mirror, the "
@@ -391,6 +402,8 @@ def main(argv=None) -> int:
                    help="[summary] episodes used per run (default: --episodes)")
     p.add_argument("--out", type=Path, default=None, help="[summary] also write a CSV")
     a, extra = p.parse_known_args(argv)
+    if a.naive and a.nodr:
+        p.error("--naive and --nodr are different models: pick one")
     bad = [x for x in a.platforms if x not in study.PLATFORMS]
     if bad:
         p.error(f"unknown platform(s) {bad}; choose from {study.PLATFORMS}")
