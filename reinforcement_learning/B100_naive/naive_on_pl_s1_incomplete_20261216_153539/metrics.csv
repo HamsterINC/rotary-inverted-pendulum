@@ -1,0 +1,1 @@
+episode,mode,real_steps,rig_minutes,return,n_steps,terminated,real_frac,balanced,time_to_balance_s,frac_upright,frac_upright_after_catch,theta_rms_deg,motor_pos_std_deg,mean_abs_action_balanced,dropped,n_valid,grad_steps,grad_steps_total,grad_per_transition
