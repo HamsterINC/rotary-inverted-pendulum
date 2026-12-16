@@ -1,0 +1,18 @@
+{
+  "inference": "baremetal_q",
+  "weight_sync": "episode",
+  "episodes": 10,
+  "real_transitions": 0,
+  "grad_steps_total": 0,
+  "grad_per_transition": NaN,
+  "rig_minutes": 1.7403204649333324,
+  "rpu_fixed_point_check": {
+    "n_unchecked": 0,
+    "n": 8000,
+    "obs_off_grid": 0,
+    "mean_mismatch": 0,
+    "log_std_mismatch": 0,
+    "action_mismatch": 0,
+    "max_action_err": 0
+  }
+}
