@@ -1,0 +1,6 @@
+episode,n_steps,cumulative_reward,terminated,truncated,mean_dt_ms,std_dt_ms,max_overrun_ms,n_violations,learner_train_calls,learner_total_train_s,grad_steps,grad_steps_total,max_dt_ms,n_gaps,n_brake,rest_wait_s,tared,weights_grad_step,upload_s,n_weight_updates,weights_grad_step_end,fpga_n_actions,fpga_period_ms,fpga_period_std_ms,fpga_jitter_pct,fpga_period_max_ms,fpga_delay_ms,fpga_delay_std_ms,fpga_delay_p99_ms,fpga_delay_max_ms,fpga_n_late_ticks,fpga_n_no_new_sample,fpga_n_sync_misses,fpga_obs_age_ms,fpga_compute_ms,rpu_compute_us,rpu_compute_max_us
+1,800,9109.991,0,1,10.058,0.605,10.000,0,0,0.000,0,0,,,,0.63,1,0,,0,0,799,10.052,1.186,11.800,25.298,2.920,1.745,10.283,21.193,30,0,8,,,,
+2,800,9930.227,0,1,9.998,0.096,0.000,0,0,0.000,0,0,,,,4.27,1,0,,0,0,799,9.995,0.475,4.754,15.474,2.541,0.632,6.452,8.235,8,0,3,,,,
+3,800,9722.885,0,1,9.995,0.175,0.000,0,0,0.000,0,0,,,,1.93,1,0,,0,0,799,9.995,0.537,5.376,13.846,2.570,0.608,5.961,8.607,14,0,4,,,,
+4,800,9751.802,0,1,9.995,0.164,0.000,0,0,0.000,0,0,,,,2.15,1,0,,0,0,799,9.995,0.560,5.602,15.204,2.533,0.635,6.791,7.956,11,0,2,,,,
+5,800,9724.683,0,1,10.008,0.297,4.000,0,0,0.000,0,0,,,,2.57,1,0,,0,0,799,10.009,0.563,5.630,16.038,2.565,0.997,7.473,15.761,10,0,3,,,,

@@ -1,0 +1,6 @@
+episode,mode,real_steps,rig_minutes,return,n_steps,terminated,real_frac,balanced,time_to_balance_s,frac_upright,frac_upright_after_catch,theta_rms_deg,motor_pos_std_deg,mean_abs_action_balanced,dropped,n_valid,grad_steps,grad_steps_total,grad_per_transition
+1,eval,0,0.15,11533.544,800,0,-,0,nan,0.415,nan,nan,nan,nan,0,800,0,0,-
+2,eval,0,0.32,10640.078,800,0,-,0,nan,0.28125,nan,nan,nan,nan,0,800,0,0,-
+3,eval,0,0.50,10608.974,800,0,-,0,nan,0.25125,nan,nan,nan,nan,0,800,0,0,-
+4,eval,0,0.68,10767.499,800,0,-,0,nan,0.325,nan,nan,nan,nan,0,800,0,0,-
+5,eval,0,0.85,10593.282,800,0,-,0,nan,0.29,nan,nan,nan,nan,0,800,0,0,-
