@@ -6,6 +6,8 @@ Default panels (100 Hz, override any of them with --tl/--tr/--bl/--br):
 
                       no timing DR in sim      timing DR in sim
     without pivot     runs/B100_clean_no_dr    B100_rig
+                      (else B100_nodr/nodr_on_*,
+                       the 10-episode fixed-policy runs)
     with pivot        runs/B100_pivot_no_dr    B100_pivot
 
 Each panel: one curve per platform (from source.json "inference"), time upright
@@ -61,10 +63,21 @@ def draw(ax, folder_name: str, title: str, n_eps: int, smooth: int) -> None:
     ax.set_xlim(1, n_eps)
     ax.set_ylim(0, 1)
     ax.grid(alpha=.3)
-    folder = find(folder_name)
+    # "folder" or "folder/pattern*" (e.g. B100_nodr/nodr_on_*)
+    base, _, pattern = folder_name.rpartition("/") if "*" in folder_name else (folder_name, "", "*")
+    folder = find(base)
     runs = [] if folder is None else [
-        r for r in sorted(folder.iterdir())
+        r for r in sorted(folder.glob(pattern))
         if r.is_dir() and "_incomplete_" not in r.name and (r / "metrics.csv").exists()]
+    lengths = [len(upright(r)) for r in runs]
+    if runs and min(lengths) < n_eps:        # e.g. the 10-episode fixed-policy runs
+        n_eps = min(lengths)
+        ax.set_xlim(1, n_eps)
+    fixed = runs and all(json.loads((r / "source.json").read_text()).get("no_learn")
+                         for r in runs if (r / "source.json").exists())
+    if fixed:
+        ax.set_title(f"{title}\n(fixed policy, no learning, {n_eps} episodes)", fontsize=10)
+        smooth = 1
     curves: dict[str, list[np.ndarray]] = {}
     for r in runs:
         u = upright(r)
@@ -100,7 +113,9 @@ def main(argv=None) -> int:
     p.add_argument("--out", type=Path, default=Path("dr_grid.png"))
     a = p.parse_args(argv)
     hz = a.rate
-    panels = [a.tl or f"B{hz}_clean_no_dr", a.tr or f"B{hz}_rig",
+    tl = a.tl or (f"B{hz}_clean_no_dr" if find(f"B{hz}_clean_no_dr")
+                  else f"B{hz}_nodr/nodr_on_*")        # fall back to the zero-shot runs
+    panels = [tl, a.tr or f"B{hz}_rig",
               a.bl or f"B{hz}_pivot_no_dr", a.br or f"B{hz}_pivot"]
     titles = ["No timing DR in sim, without pivot weight",
               "Timing DR in sim, without pivot weight",
@@ -110,9 +125,11 @@ def main(argv=None) -> int:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    fig, axs = plt.subplots(2, 2, figsize=(10, 7), sharex=True, sharey=True)
+    fig, axs = plt.subplots(2, 2, figsize=(10, 7.4), sharey=True)
     for ax, folder, title in zip(axs.flat, panels, titles):
         draw(ax, folder, title, a.episodes, a.smooth)
+    for ax in axs.flat:
+        ax.tick_params(labelbottom=True)
     for ax in axs[1]:
         ax.set_xlabel("Episode on the rig")
     for ax in axs[:, 0]:
@@ -123,7 +140,7 @@ def main(argv=None) -> int:
     fig.savefig(a.out, dpi=150)
     print("wrote", a.out)
     for folder in panels:
-        f = find(folder)
+        f = find(folder.rpartition("/")[0] if "*" in folder else folder)
         print(f"  {folder:22s} {f if f else 'not found'}")
     return 0
 

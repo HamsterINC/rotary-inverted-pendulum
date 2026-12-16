@@ -266,6 +266,11 @@ class RealRotaryInvertedPendulumEnv(gym.Env):
         # Per-episode state
         self._step_count = 0
         self._last_accel_cmd = 0.0  # most recent accel command sent (rad/s²)
+        # Artificial extra transport delay for experiments (finetune_async
+        # --extra-delay-ms; 0 = off). Whole control periods go through a FIFO of
+        # accel commands, the remainder is a sleep before the command is sent.
+        self.extra_delay_s = 0.0
+        self._delay_fifo: deque | None = None
         self._prev_action = 0.0     # last applied action (∈ [-1, 1]); fed into obs
         self._motor_pos_prev = 0.0
         self._phi_prev = 0.0
@@ -649,6 +654,7 @@ class RealRotaryInvertedPendulumEnv(gym.Env):
         self._last_time_us = time_us
         self._prev_action = 0.0
         self._last_accel_cmd = 0.0
+        self._delay_fifo = None     # extra delay restarts from zero commands
         self._step_count = 0
         self._obs_history.clear()  # _build_obs reseeds with the initial frame
         self._next_tick = time.monotonic()
@@ -681,6 +687,20 @@ class RealRotaryInvertedPendulumEnv(gym.Env):
             accel_cmd = 0.0
         elif self._motor_pos_prev <= -MOTOR_SAFE_LIMIT_RAD and accel_cmd < 0.0:
             accel_cmd = 0.0
+        if self.extra_delay_s > 0.0:
+            n = int(self.extra_delay_s / self._dt + 1e-9)       # whole periods
+            rest = self.extra_delay_s - n * self._dt
+            if self._delay_fifo is None or self._delay_fifo.maxlen != n + 1:
+                self._delay_fifo = deque([0.0] * (n + 1), maxlen=n + 1)
+            self._delay_fifo.append(accel_cmd)
+            accel_cmd = self._delay_fifo[0]                     # sent n periods ago
+            # the rail check again, for the delayed command and the current position
+            if self._motor_pos_prev >= MOTOR_SAFE_LIMIT_RAD and accel_cmd > 0.0:
+                accel_cmd = 0.0
+            elif self._motor_pos_prev <= -MOTOR_SAFE_LIMIT_RAD and accel_cmd < 0.0:
+                accel_cmd = 0.0
+            if rest > 1e-4:
+                time.sleep(rest)
         self._last_accel_cmd = accel_cmd
         client.set_acceleration(accel_cmd)
         return a

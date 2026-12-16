@@ -674,6 +674,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="[cpu, baremetal] deterministic actions during data collection. "
                         "Default is stochastic, matching SAC training-time "
                         "behaviour and what the policy was optimised for.")
+    p.add_argument("--extra-delay-ms", type=float, default=0.0,
+                   help="[cpu only] artificial extra transport delay on every motor "
+                        "command (experiments: how much delay a policy tolerates). "
+                        "Whole control periods are queued, the rest is a sleep; use "
+                        "multiples of the period to keep the loop timing intact.")
     p.add_argument("--dt-jitter-frac", type=float, default=0.05,
                    help="[cpu, baremetal] control-rate jitter (DR on dt). Each tick interval "
                         "is multiplied by uniform(1-frac, 1+frac). Default 0.05 "
@@ -837,6 +842,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     use_pl = args.inference == "pl"
     use_rpu = args.inference == "baremetal"
+    if args.extra_delay_ms and args.inference != "cpu":
+        p.error("--extra-delay-ms only works with --inference cpu")
+    if args.extra_delay_ms < 0:
+        p.error("--extra-delay-ms must be >= 0")
     if use_pl and args.numerics == "float":
         print("ERROR: --inference pl always runs the PL's fixed point; --numerics float "
               "is for cpu / baremetal", file=sys.stderr)
@@ -995,6 +1004,9 @@ def main(argv: list[str] | None = None) -> int:
                   "FPGA sample at this rate, so the sample-synced loop runs strict "
                   "timing (use --no-sample-sync for sub-sample dt jitter)")
         env = RealRotaryInvertedPendulumEnv.from_config(cfg, **env_overrides)
+        env.extra_delay_s = args.extra_delay_ms / 1000.0
+        if args.extra_delay_ms:
+            print(f"EXTRA DELAY: every motor command is sent {args.extra_delay_ms:g} ms late")
         if cpu_q:
             from Deploy.FPGA.weight_loader import FRAC_W
             env.obs_frac_bits = FRAC_W      # PL input grid for the policy AND the buffer
@@ -1025,6 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
                    "param_noise": args.param_noise if use_pl else None,
                    "deterministic": bool(args.deterministic) if not use_pl else True,
                    "dt_jitter_frac": args.dt_jitter_frac if not use_pl else None,
+                   "extra_delay_ms": args.extra_delay_ms,
                    "gradient_steps": args.gradient_steps,
                    "max_grad_per_transition": args.max_grad_per_transition,
                    "learning_rate": args.learning_rate,
