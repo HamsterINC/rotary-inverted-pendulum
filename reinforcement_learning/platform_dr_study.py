@@ -32,6 +32,12 @@ where it stopped):
              SIM_REAL/B<rate>_rig) for every --rates, then one line per rate
              and platform: mean ± std over seeds.
 
+Fully timing-naive variant (--naive, implies --nodr): the same, but the
+observation staleness is fixed at 4 ms as well. Without it every model,
+no-DR included, trains with 2-10 ms of randomised staleness, which acts on
+the loop like a transport delay. Models B<rate>_naive_s<seed>, study
+B<rate>_naive_study, rig runs runs/B<rate>_naive/.
+
 No-timing-DR comparison (--nodr, any stage; --rates picks 50 and/or 100 Hz):
 how much worse is a policy trained WITHOUT timing randomisation on each
 platform? One no-DR model per seed runs on all three platforms, so the
@@ -130,7 +136,12 @@ TRAIN_ARGS = [*TASK_ARGS, "--control-freq", f"{CONTROL_FREQ:g}"]
 # The no-timing-DR model: everything else (plant, friction, noise, ...) is randomised
 # as for the platform models. Explicit zeros: unset flags mean the env's defaults
 # (0-20 ms delay, +-5 % period jitter, +-0.1 tick delay jitter).
-NODR = "nodr"
+NODR = "nodr"          # switched to NAIVE by --naive (main)
+NAIVE = "naive"
+# --naive: like no-DR, but the observation staleness is fixed too (the env
+# randomises it 2-10 ms per episode for every model otherwise), so the model
+# sees no timing variation at all. Fixed at the env nominal.
+NAIVE_STALENESS_S = 0.004
 NODR_DR = {"delay_min_s": 0.0, "delay_max_s": 0.0, "delay_jitter_s": 0.0, "dt_jitter_frac": 0.0}
 NODR_EPISODES = 10
 FINETUNE_ARGS = ["--episodes", "30", "--dt-jitter-frac", "0.0", "--reset-settle-s", "5",
@@ -142,7 +153,7 @@ PL_BITSTREAM = {100: "Deploy/FPGA/FPGA_DEPLOYMENT_100HERTZ.xsa"}
 def timing_dr(platform: str, hz: float = CONTROL_FREQ) -> dict:
     """Sim DR settings (seconds / fraction) from the measured timing. The period
     jitter is a fraction of the control period, so it depends on the rate."""
-    if platform == NODR:
+    if platform in ("nodr", NAIVE):
         return dict(NODR_DR)
     t, e = THESIS_TIMING[platform]["train"], THESIS_TIMING[platform]["eval"]
     s3 = math.sqrt(3.0)
@@ -161,7 +172,9 @@ def dr_args(platform: str, hz: float = CONTROL_FREQ) -> list[str]:
     return ["--dr-transport-delay-min", repr(d["delay_min_s"]),
             "--dr-transport-delay-max", repr(d["delay_max_s"]),
             "--dr-delay-jitter-s", repr(d["delay_jitter_s"]),
-            "--dr-dt-jitter-frac", repr(d["dt_jitter_frac"])]
+            "--dr-dt-jitter-frac", repr(d["dt_jitter_frac"]),
+            *(["--dr-obs-staleness-min", repr(NAIVE_STALENESS_S),
+               "--dr-obs-staleness-max", repr(NAIVE_STALENESS_S)] if platform == NAIVE else [])]
 
 
 def run_name(platform: str, seed: int, hz: float = CONTROL_FREQ) -> str:
@@ -488,7 +501,7 @@ def stage_train_nodr(a) -> None:
 def stage_select_nodr(a) -> None:
     platforms = [p for p in PLATFORMS if p in a.platforms]
     for hz in sorted(a.rates):
-        study = HERE / f"B{hz}_nodr_study"
+        study = HERE / f"B{hz}_{NODR}_study"
         runs = []
         for seed in a.seeds:
             run = TRAIN_RUNS / run_name(NODR, seed, hz)
@@ -515,7 +528,7 @@ def stage_select_nodr(a) -> None:
         cross = []
         for seed, run in runs:
             for plat in platforms:
-                cross.append(("nodr", seed, (run / "selected.zip", plat, seed, a, hz)))
+                cross.append((NODR, seed, (run / "selected.zip", plat, seed, a, hz)))
                 matched = TRAIN_RUNS / run_name(plat, seed, hz) / "selected.zip"
                 if matched.exists():
                     cross.append(("matched", seed, (matched, plat, seed, a, hz)))
@@ -534,9 +547,9 @@ def stage_select_nodr(a) -> None:
         print(f"  {'platform':10s} {'matched':>9s} {'no-DR':>9s} {'change %':>8s}")
         for plat in platforms:
             got = {k: [c["return"] for (kk, _, _), c in zip(cross, res)
-                       if kk == k and c["env"] == plat] for k in ("matched", "nodr")}
+                       if kk == k and c["env"] == plat] for k in ("matched", NODR)}
             mm = sum(got["matched"]) / len(got["matched"]) if got["matched"] else float("nan")
-            nm = sum(got["nodr"]) / len(got["nodr"])
+            nm = sum(got[NODR]) / len(got[NODR])
             print(f"  {plat:10s} {mm:9.0f} {nm:9.0f} {100 * (nm - mm) / mm:8.1f}")
         print(f"[select] wrote {(study / 'selection.csv').relative_to(HERE)}")
 
@@ -555,7 +568,7 @@ def nodr_jobs(a) -> list[dict]:
                     src = run_name(NODR if kind == NODR else plat, seed, hz)
                     jobs.append({"hz": hz, "seed": seed, "platform": plat, "kind": kind,
                                  "run": f"Training/runs/{src}",
-                                 "label": f"B{hz}_nodr/{kind}_on_{plat}_s{seed}"})
+                                 "label": f"B{hz}_{NODR}/{kind}_on_{plat}_s{seed}"})
     return jobs
 
 
@@ -606,10 +619,10 @@ def stage_rig_nodr(a, extra: list[str]) -> int:
 def stage_summary_nodr(a) -> None:
     shown = 0
     for hz in sorted(a.rates):
-        folder = next((r / f"B{hz}_nodr" for r in (HERE / "runs", HERE / "SIM_REAL")
-                       if (r / f"B{hz}_nodr").is_dir()), None)
+        folder = next((r / f"B{hz}_{NODR}" for r in (HERE / "runs", HERE / "SIM_REAL")
+                       if (r / f"B{hz}_{NODR}").is_dir()), None)
         if folder is None:
-            print(f"[summary] {hz} Hz: no runs (looked for runs/B{hz}_nodr and SIM_REAL/B{hz}_nodr)")
+            print(f"[summary] {hz} Hz: no runs (looked for runs/B{hz}_{NODR} and SIM_REAL/B{hz}_{NODR})")
             continue
         shown += 1
         res = {}                                   # (kind, platform, seed) -> stats
@@ -672,6 +685,10 @@ def main(argv=None) -> int:
                         "100, or 50,100 (50 Hz first)")
     p.add_argument("--nodr", action="store_true",
                    help="the no-timing-DR comparison instead of the platform study (see above)")
+    p.add_argument("--naive", action="store_true",
+                   help="with --nodr (implied): also fix the observation staleness at "
+                        f"{NAIVE_STALENESS_S * 1e3:g} ms instead of the 2-10 ms every model "
+                        "is trained with; models B<rate>_naive_s<seed>, runs B<rate>_naive")
     p.add_argument("--nodr-episodes", type=int, default=NODR_EPISODES,
                    help="[rig --nodr] deterministic episodes per fixed-policy run")
     p.add_argument("--select-episodes", type=int, default=50)
@@ -687,6 +704,9 @@ def main(argv=None) -> int:
         p.error(f"unrecognised arguments {extra} (extra arguments are passed to "
                 "finetune_async.py in the rig stage only)")
 
+    if a.naive:
+        global NODR
+        NODR, a.nodr = NAIVE, True
     if a.nodr:
         if a.stage == "show":
             for hz in sorted(a.rates):

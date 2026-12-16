@@ -10,7 +10,9 @@ says it should, the sim's delay model (and so the timing-DR question) holds.
     sudo -E python delay_rig_check.py rig                # board: all runs, asks before each
     python delay_rig_check.py summary                    # table (+ sim curve if present)
 
-Defaults: 100 Hz, seeds 0,1,2, delays 0,20,40 ms, 5 episodes per run.
+Defaults: 100 Hz, seeds 0,1,2, delays 0,20,30,40 ms, 5 episodes per run
+(24 runs, about an hour). In the sim (delay_sweep.py) every model holds up to
+about 20 ms and fails between 25 and 40 ms; 30 ms separates the models most.
 Runs go to runs/B<rate>_delay/<model>_s<seed>_d<ms>/. Finished runs are
 skipped, so after Ctrl-C the same command continues. Model order alternates
 per seed and delay. Use multiples of the control period (10 ms at 100 Hz): the
@@ -170,7 +172,7 @@ def main(argv=None) -> int:
     p.add_argument("--rate", type=int, default=100)
     p.add_argument("--seeds", type=lambda s: [int(x) for x in s.split(",")], default=[0, 1, 2])
     p.add_argument("--delays", type=lambda s: [float(x) for x in s.split(",")],
-                   default=[0.0, 20.0, 40.0], help="extra delays in ms (default 0,20,40)")
+                   default=[0.0, 20.0, 30.0, 40.0], help="extra delays in ms (default 0,20,30,40)")
     p.add_argument("--episodes", type=int, default=5)
     p.add_argument("--plot", type=Path, default=None, help="[summary] also write a figure")
     a, extra = p.parse_known_args(argv)
