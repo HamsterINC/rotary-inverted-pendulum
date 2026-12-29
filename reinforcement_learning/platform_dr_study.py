@@ -99,6 +99,14 @@ period, which already contains the change in delay.
 
 The PL needs no timing-DR model: its delay is a constant 0.17 ms without jitter,
 so there is nothing to randomise and it runs the naive model.
+
+Timing-DR policies with and without training running (--load, v3 only): each policy
+on its own platform with frozen weights, the same test, checks and run folder as
+platform_naive_study.py -> runs/B100v3_load/matched_on_<platform>_s<seed>/.
+
+    python platform_dr_study.py rig --load        # board: 6 runs, ~25 min
+    python platform_dr_study.py summary --load    # check and summarise
+    python platform_dr_study.py show --load       # only print the commands
 """
 from __future__ import annotations
 
@@ -421,6 +429,16 @@ def select_rate(a, hz: int) -> None:
 
 
 # --------------------------------------------------------------------------- rig
+def stage_load(a) -> int:
+    """The test of platform_naive_study.py with each platform's own timing-DR policy."""
+    import platform_naive_study as load
+    load.KIND = "matched"
+    todo = load.jobs(a.seeds, [p for p in ("cpu", "baremetal") if p in a.platforms])
+    if a.stage == "summary":
+        return load.summarise(todo)
+    return load.rig(todo, argparse.Namespace(dry_run=a.stage == "show", keep_buffer=False))
+
+
 def rig_order(models: list[dict], seeds: list[int], platforms: list[str]) -> list[dict]:
     """Latin square: seed k starts at platform k (mod n), so every platform runs
     first, middle and last equally often."""
@@ -748,6 +766,9 @@ def main(argv=None) -> int:
                         "only: also fix the observation staleness at "
                         f"{NAIVE_STALENESS_S * 1e3:g} ms instead of the 2-10 ms every model "
                         "is trained with; models B<rate>_naive_s<seed>, runs B<rate>_naive")
+    p.add_argument("--load", action="store_true",
+                   help="[rig, summary, show] the timing-DR policies with frozen weights, with "
+                        "and without training running (v3, 100 Hz, Linux and bare metal)")
     p.add_argument("--nodr-episodes", type=int, default=NODR_EPISODES,
                    help="[rig --nodr] deterministic episodes per fixed-policy run")
     p.add_argument("--select-episodes", type=int, default=50)
@@ -762,6 +783,18 @@ def main(argv=None) -> int:
     if extra and a.stage != "rig":
         p.error(f"unrecognised arguments {extra} (extra arguments are passed to "
                 "finetune_async.py in the rig stage only)")
+
+    if a.load:
+        if a.stage not in ("rig", "summary", "show"):
+            p.error("--load works with rig, summary and show")
+        if a.nodr or a.naive:
+            p.error("--load runs the timing-DR policies; for the naive ones use "
+                    "platform_naive_study.py")
+        if a.tag not in ("", "v3") or extra:
+            p.error("--load has fixed settings (v3, 100 Hz) and takes no extra arguments")
+        if not set(a.platforms) & {"cpu", "baremetal"}:
+            p.error("the PL has no timing-DR policy")
+        return stage_load(a)
 
     global TAG
     TAG = a.tag

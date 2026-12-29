@@ -45,6 +45,7 @@ HERE = Path(__file__).resolve().parent
 PLATFORMS = ("cpu", "baremetal", "pl")
 LABEL = {"cpu": "Linux", "baremetal": "Bare metal", "pl": "PL"}
 GROUP = "B100v3_load"
+KIND = "naive"              # "matched": platform_dr_study.py --load, each platform's own timing DR policy
 HZ = 100
 WARMUP = 2                  # episodes left out
 EPISODES = WARMUP + 20      # 10 busy + 10 idle
@@ -52,13 +53,13 @@ EPISODES = WARMUP + 20      # 10 busy + 10 idle
 PL_BITSTREAM = "Deploy/FPGA/FPGA_DEPLOYMENT_100HERTZ.xsa"
 
 
-def source(seed: int) -> Path:
-    return HERE / "Training" / "runs" / f"B100v3_naive_s{seed}"
+def source(platform: str, seed: int) -> Path:
+    return HERE / "Training" / "runs" / f"B100v3_{'naive' if KIND == 'naive' else platform}_s{seed}"
 
 
 def output(platform: str, seed: int) -> Path:
     """runs/ is not in git, so on the PC the results may lie one level up."""
-    name = f"naive_on_{platform}_s{seed}"
+    name = f"{KIND}_on_{platform}_s{seed}"
     run, copied = HERE / "runs" / GROUP / name, HERE / GROUP / name
     return copied if copied.exists() and not run.exists() else run
 
@@ -73,7 +74,7 @@ def jobs(seeds: list[int], platforms: list[str]) -> list[tuple[str, int]]:
 
 
 def command(platform: str, seed: int) -> list[str]:
-    return [sys.executable, "finetune_async.py", f"Training/runs/{source(seed).name}",
+    return [sys.executable, "finetune_async.py", f"Training/runs/{source(platform, seed).name}",
             "--inference", platform, "--checkpoint", "selected.zip",
             "--control-freq", str(HZ), "--learning-rate", "0",
             "--eval-every", "1", "--eval-learner", "alternate", "--keep-eval-samples",
@@ -114,7 +115,7 @@ def check(platform: str, seed: int) -> list[str]:
         return [f"only {read_json(run / 'run_summary.json').get('episodes', 0)} "
                 f"of {EPISODES} episodes"]
     bad = []
-    before, after = actor_weights(source(seed) / "selected.zip"), actor_weights(run / "last.zip")
+    before, after = actor_weights(source(platform, seed) / "selected.zip"), actor_weights(run / "last.zip")
     if not before or before.keys() != after.keys() or any(
             not torch.equal(before[k], after[k]) for k in before):
         bad.append("the weights of the policy changed")
@@ -206,8 +207,8 @@ def run_job(cmd: list[str]) -> tuple[int, bool]:
 
 
 def rig(todo: list[tuple[str, int]], a) -> int:
-    missing = [source(s).name for s in sorted({s for _, s in todo})
-               if not (source(s) / "selected.zip").exists()]
+    missing = sorted({source(p, s).name for p, s in todo
+                      if not (source(p, s) / "selected.zip").exists()})
     if missing:
         raise SystemExit(f"[rig] no selected.zip in Training/runs for: {', '.join(missing)}\n"
                          "Pull the policies first")
