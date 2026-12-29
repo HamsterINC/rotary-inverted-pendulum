@@ -3,7 +3,7 @@
   "weight_sync": "continuous",
   "episodes": 22,
   "real_transitions": 17600,
-  "grad_steps_total": 424,
-  "grad_per_transition": 0.02409090909090909,
-  "rig_minutes": 4.3446854802500035
+  "grad_steps_total": 540,
+  "grad_per_transition": 0.03068181818181818,
+  "rig_minutes": 4.460339766833325
 }
