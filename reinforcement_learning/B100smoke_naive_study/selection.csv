@@ -1,0 +1,6 @@
+rate_hz,model,seed,env,checkpoint,selected,return,return_std,upright
+100,naive,0,naive,sac_1000_steps.zip,False,6144.978289848088,793.9894953759331,0.01
+100,naive,0,naive,best_model.zip,False,6144.978289848088,793.9894953759331,0.01
+100,naive,0,naive,last.zip,True,6525.320918202809,1225.0280840383593,0.025625
+100,naive,0,cpu,selected.zip,cross,6634.898227571102,1296.5369118261433,0.029375
+100,matched,0,cpu,selected.zip,cross,5708.138602577172,476.1922813394276,0.0

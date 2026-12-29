@@ -1,0 +1,65 @@
+{
+  "started": "2026-12-25 15:27:52",
+  "status": "running",
+  "tag": "v2",
+  "commands": [
+    "python platform_dr_study.py all --tag v2 --rates 100 --seeds 0 --platforms cpu --workers 3",
+    "python platform_dr_study.py all --tag v2 --rates 100 --seeds 0 --platforms cpu --workers 3 --naive"
+  ],
+  "git_commit": "02fc881472778c2bc8ca176e240faecfce9c2d8a",
+  "uncommitted_sources": [
+    "platform_dr_study.py",
+    "Simulation/pendulum_env.py",
+    "Training/train_sac.py",
+    "Training/train_sac_qat.py",
+    "retrain_policies.py"
+  ],
+  "source_sha256": {
+    "platform_dr_study.py": "aad979e0b3c5389e4f1ccc3e4e22664c8b8b2aa4cb39b5482f0d91caa2dc2fa6",
+    "Simulation/pendulum_env.py": "9d687ade4f9120d0f8d5ee05a93452c6f43975e4e8701bb51f70affa49acfb54",
+    "Simulation/pendulum_geometry.py": "6403343f84340349787a055867c9c4a7b052cf47e7af2bfffffbb61ec3286921",
+    "Training/train_sac.py": "139d2636bcbb2961a417780fe5010ded9c96d44e4b92f65cbc3f8df7eda8d4b8",
+    "Training/train_sac_qat.py": "3231d6e5b70ae1552857df1c19860ab81a268e1f18cc3509d510e5f0d08be81d",
+    "Training/qat.py": "c2843a6186640228c372d29b880ea8847505027346da3c5783f1602c68952edf",
+    "Training/reward.py": "eb5a3ea74d10332b515a50ee8dd6964530ea4b22e8d2a85f260d0604bec6120b",
+    "Training/symmetry.py": "6574198151a9bda64f4748e3f23feda2d7a15549520eec5c7fd328596436ec8c",
+    "sysid_params.json": "5e25e7e99ea1aaef438d59dc01a1cd6469dded5b0b8c5edf329c533259ed9f8d"
+  },
+  "packages": {
+    "python": "3.10.20",
+    "numpy": "2.2.6",
+    "torch": "2.10.0",
+    "stable-baselines3": "2.8.0",
+    "gymnasium": "1.2.3",
+    "mujoco": "3.9.0"
+  },
+  "timing_dr": {
+    "cpu": {
+      "delay_min_s": 0.001972,
+      "delay_max_s": 0.001972,
+      "delay_jitter_s": 0.0,
+      "dt_jitter_frac": 0.0,
+      "delay_exp_s": [
+        0.0001,
+        0.00426
+      ],
+      "period_exp_s": [
+        0.0,
+        0.00274
+      ]
+    },
+    "naive": {
+      "delay_min_s": 0.0,
+      "delay_max_s": 0.0,
+      "delay_jitter_s": 0.0,
+      "dt_jitter_frac": 0.0
+    }
+  },
+  "stages": [
+    {
+      "command": "all --tag v2 --rates 100 --seeds 0 --platforms cpu --workers 3",
+      "minutes": 50.7
+    }
+  ],
+  "policies": {}
+}

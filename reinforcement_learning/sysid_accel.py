@@ -52,7 +52,12 @@ import mujoco
 
 FPGA = True
 if FPGA:
-    from Deploy.FPGA.FPGA_lowlevel_client import FpgaLowLevelClient as LowLevelClient
+    try:
+        from Deploy.FPGA.FPGA_lowlevel_client import FpgaLowLevelClient as LowLevelClient
+    except ModuleNotFoundError as e:
+        if e.name != "pynq":
+            raise
+        LowLevelClient = None      # PC: only --fit-from (re-analysis) works
 else:
     from Deploy.ESP32.lowlevel_client import LowLevelClient
 
@@ -65,7 +70,8 @@ from Simulation.pendulum_env import (
 
 
 SAMPLE_RATE_HZ = 100.0   # real-rig sampling/command rate (serial round trip bound)
-SIM_RATE_HZ = 100.0      # sim control rate (any rate works; commands are ZOH)
+SIM_RATE_HZ = 100.0      # sim control rate: keep it at the TRAINING rate. At 500 Hz
+                         # an error that scales with the control step stays hidden.
 
 
 # ---------------------------------------------------------------------------
@@ -299,13 +305,6 @@ def run_sim(t_cmd: np.ndarray, accel_cmd: np.ndarray, duration: float,
     """
     period = 1.0 / sim_rate
     n = int(duration * sim_rate) + 1
-
-    # The env's FractionalDelay holds max_delay_steps=8 control ticks.
-    max_delay_s = 8.0 / sim_rate
-    if transport_delay_s > max_delay_s + 1e-9:
-        print(f"  WARNING: sim delay {1e3*transport_delay_s:.1f} ms exceeds the env's "
-              f"8-tick buffer at {sim_rate:.0f} Hz ({1e3*max_delay_s:.1f} ms); it will saturate. "
-              f"Lower --sim-rate to extend the range.")
 
     env = RotaryInvertedPendulumEnv(
         control_freq_hz=sim_rate,

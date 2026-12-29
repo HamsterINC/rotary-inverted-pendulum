@@ -317,6 +317,24 @@ def _save_artifacts(model: SAC, real_buf, run_dir: Path, *, suffix: str = "") ->
     print(f"  saved policy → {pol_path.name}, real buffer ({n} transitions) → {buf_dir.name}/")
 
 
+def _save_motion(episodes: list, run_dir: Path) -> None:
+    """--no-learn: write the episodes so far to motion/ (same arrays as
+    real_buffer/, one row per control step). For fit_motor_response.py and
+    validate_simulator.py only; never loaded as a replay buffer."""
+    ts = [t for ep in episodes for t in ep]
+    if not ts:
+        return
+    out = run_dir / "motion"
+    out.mkdir(exist_ok=True)
+    for name, rows in (
+            ("observations", [t.obs for t in ts]),
+            ("next_observations", [t.next_obs for t in ts]),
+            ("actions", [np.asarray(t.action).reshape(-1) for t in ts]),
+            ("dones", [t.terminated or t.truncated for t in ts]),
+            ("timeouts", [t.truncated and not t.terminated for t in ts])):
+        np.save(out / f"{name}.npy", np.asarray(rows, dtype=np.float32)[:, None])
+
+
 def _cpu_episode_metrics(transitions, control_freq: float,
                          theta_thresh: float, hold_s: float) -> dict:
     """Balance metrics from CPU-loop transitions, in order.
@@ -731,7 +749,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="run the policy only: every episode is a deterministic eval "
                         "with the loaded weights, no replay buffers are loaded, no "
                         "gradient steps are taken and no checkpoints are written "
-                        "(metrics/timing CSVs and eval_summary.json still are). "
+                        "(metrics/timing CSVs, eval_summary.json and the measured "
+                        "motion in motion/ still are). "
                         "run_policy.py is this flag as a wrapper.")
     p.add_argument("--episodes", type=int, default=50,
                    help="number of real-device episodes to collect")
@@ -1229,6 +1248,7 @@ def main(argv: list[str] | None = None) -> int:
     n_episodes_done = 0
     calls_ep, grad_ep, train_s_ep = 0, 0, 0.0
     cur_transitions: list = []  # cpu: transitions of the running episode
+    motion: list = []           # --no-learn: transitions per episode, for motion/
     frozen_for_eval = False     # continuous sync: no updates during an eval
     learner_idle = False        # --eval-learner idle/alternate: no train() this episode
     drop_samples = False        # eval episode without --keep-eval-samples: don't buffer
@@ -1416,6 +1436,9 @@ def main(argv: list[str] | None = None) -> int:
             ep = payload
             if not drop:
                 n_real_run += _add_to_buffer(model, _pl_episode_transitions(ep))
+            if args.no_learn:
+                motion.append(_pl_episode_transitions(ep))
+                _save_motion(motion, run_dir)
             if use_rpu:
                 from Deploy.FPGA.FPGA_rpu_env import episode_balance_inputs
                 m = balance_metrics(*episode_balance_inputs(ep), control_freq,
@@ -1439,6 +1462,9 @@ def main(argv: list[str] | None = None) -> int:
                 n_real_run += _add_to_buffer(model, stragglers)
             cur_transitions.extend(stragglers)          # metrics use them either way
             transitions, cur_transitions = cur_transitions, []
+            if args.no_learn:
+                motion.append(transitions)
+                _save_motion(motion, run_dir)
             stats = payload["stats"]
             if weight_sync == "continuous":
                 snapshot.refresh_from(model.actor)   # hand the eval-time training on

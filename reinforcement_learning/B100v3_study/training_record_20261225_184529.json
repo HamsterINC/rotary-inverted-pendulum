@@ -1,0 +1,110 @@
+{
+  "started": "2026-12-25 18:45:29",
+  "status": "finished",
+  "tag": "v3",
+  "commands": [
+    "python platform_dr_study.py all --tag v3 --rates 100 --seeds 0,1,2 --platforms cpu,baremetal --workers 3",
+    "python platform_dr_study.py all --tag v3 --rates 100 --seeds 0,1,2 --platforms cpu,baremetal --workers 3 --naive"
+  ],
+  "git_commit": "02fc881472778c2bc8ca176e240faecfce9c2d8a",
+  "uncommitted_sources": [
+    "platform_dr_study.py",
+    "Simulation/pendulum_env.py",
+    "Training/train_sac.py",
+    "Training/train_sac_qat.py",
+    "retrain_policies.py"
+  ],
+  "source_sha256": {
+    "platform_dr_study.py": "f160cef35ae8ff1057949c903c8853ac6b73327e898ac4bf0f00f9692d91268e",
+    "Simulation/pendulum_env.py": "4c29e08e27ba081f26bc8895169d5899399071cc57c51d867b759e99db559bc6",
+    "Simulation/pendulum_geometry.py": "6403343f84340349787a055867c9c4a7b052cf47e7af2bfffffbb61ec3286921",
+    "Training/train_sac.py": "139d2636bcbb2961a417780fe5010ded9c96d44e4b92f65cbc3f8df7eda8d4b8",
+    "Training/train_sac_qat.py": "3231d6e5b70ae1552857df1c19860ab81a268e1f18cc3509d510e5f0d08be81d",
+    "Training/qat.py": "c2843a6186640228c372d29b880ea8847505027346da3c5783f1602c68952edf",
+    "Training/reward.py": "eb5a3ea74d10332b515a50ee8dd6964530ea4b22e8d2a85f260d0604bec6120b",
+    "Training/symmetry.py": "6574198151a9bda64f4748e3f23feda2d7a15549520eec5c7fd328596436ec8c",
+    "sysid_params.json": "5e25e7e99ea1aaef438d59dc01a1cd6469dded5b0b8c5edf329c533259ed9f8d"
+  },
+  "packages": {
+    "python": "3.10.20",
+    "numpy": "2.2.6",
+    "torch": "2.10.0",
+    "stable-baselines3": "2.8.0",
+    "gymnasium": "1.2.3",
+    "mujoco": "3.9.0"
+  },
+  "timing_dr": {
+    "cpu": {
+      "delay_min_s": 0.001972,
+      "delay_max_s": 0.001972,
+      "delay_jitter_s": 0.0,
+      "dt_jitter_frac": 0.0,
+      "delay_exp_s": [
+        0.0001,
+        0.00426
+      ],
+      "period_exp_s": [
+        0.0,
+        0.00274
+      ]
+    },
+    "baremetal": {
+      "delay_min_s": 0.001796,
+      "delay_max_s": 0.001796,
+      "delay_jitter_s": 0.0,
+      "dt_jitter_frac": 0.0,
+      "delay_exp_s": [
+        0.0,
+        0.00016
+      ],
+      "period_exp_s": [
+        0.0,
+        0.0
+      ]
+    },
+    "naive": {
+      "delay_min_s": 0.0,
+      "delay_max_s": 0.0,
+      "delay_jitter_s": 0.0,
+      "dt_jitter_frac": 0.0
+    }
+  },
+  "stages": [
+    {
+      "command": "all --tag v3 --rates 100 --seeds 0,1,2 --platforms cpu,baremetal --workers 3",
+      "minutes": 226.0
+    },
+    {
+      "command": "all --tag v3 --rates 100 --seeds 0,1,2 --platforms cpu,baremetal --workers 3 --naive",
+      "minutes": 92.7
+    }
+  ],
+  "policies": {
+    "B100v3_cpu_s0": "5ea94144581098e446bff6945ecc4d7fa94c9adb81a5b1baf6a49e16ae067dfa",
+    "B100v3_cpu_s1": "a71388b9e99a837e25ad2820ed8f99fbf665c5005b3bb4c90a268f8bb69f8e89",
+    "B100v3_cpu_s2": "845b2d6423ca8649d55267aabaf276b21adeb4259182ec2d73dc0b5aa6c3e63f",
+    "B100v3_baremetal_s0": "c7d6277187ceb70b448dc7e9ea094445872b222bc79c39040237f45b42c77170",
+    "B100v3_baremetal_s1": "18ec1c21b7bcf8206c4a4ea4f001ff3f7b551e15acaa21a4cb4406c784ec19a8",
+    "B100v3_baremetal_s2": "3262b906a0dcb33dfb455d9fd9ff35948cce2fc51fd43f423bfd240d40438069",
+    "B100v3_naive_s0": "996747a2a49ff771007cc576a8d38ea424b7b1ce8b79bd9933316de82003c6da",
+    "B100v3_naive_s1": "226bd380bccf4f44b8cc8067999646abec352cc5279255e71ea36504cd209a8c",
+    "B100v3_naive_s2": "f64336291a5a2a29c79c4372801fbc8b2d0a5a1cd982ad20dfbfad1ad4910de0"
+  },
+  "ended": "2026-12-26 00:04:08",
+  "reselection": {
+    "date": "2026-12-26 00:26:07",
+    "reason": "Training used the timing_dr above, but the scoring workers lost the tag and scored under the old untagged timing. Fixed in platform_dr_study.py (_pool_map) and selection repeated, same rule.",
+    "platform_dr_study_sha256_bytes": "b2a39835e9b8b5d22e25d61f9fcc67af0ea45dd088664ea1231fd695655a971f",
+    "policies_before": {
+      "B100v3_cpu_s0": "0b53a2afa99b11ed8017443e4813d12c213696e9da54ca6eb05bd1f20f100b99",
+      "B100v3_cpu_s1": "0ea6da1b6b8e5f518d758cbbf4e5c2760e3f8c2f1b5081b687b1c85f076448da",
+      "B100v3_cpu_s2": "845b2d6423ca8649d55267aabaf276b21adeb4259182ec2d73dc0b5aa6c3e63f",
+      "B100v3_baremetal_s0": "351e69ccb18022c76b8c548fe26690d3c8a4b77c870f18468846782aed9c2951",
+      "B100v3_baremetal_s1": "18ec1c21b7bcf8206c4a4ea4f001ff3f7b551e15acaa21a4cb4406c784ec19a8",
+      "B100v3_baremetal_s2": "3262b906a0dcb33dfb455d9fd9ff35948cce2fc51fd43f423bfd240d40438069",
+      "B100v3_naive_s0": "996747a2a49ff771007cc576a8d38ea424b7b1ce8b79bd9933316de82003c6da",
+      "B100v3_naive_s1": "226bd380bccf4f44b8cc8067999646abec352cc5279255e71ea36504cd209a8c",
+      "B100v3_naive_s2": "f64336291a5a2a29c79c4372801fbc8b2d0a5a1cd982ad20dfbfad1ad4910de0"
+    }
+  }
+}

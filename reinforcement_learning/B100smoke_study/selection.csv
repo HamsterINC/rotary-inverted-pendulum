@@ -1,0 +1,5 @@
+run,platform,seed,env,checkpoint,selected,return,return_std,upright
+B100smoke_cpu_s0,cpu,0,cpu,sac_1000_steps.zip,False,5669.365625291932,436.1431091080731,0.0
+B100smoke_cpu_s0,cpu,0,cpu,best_model.zip,False,5669.365625291932,436.1431091080731,0.0
+B100smoke_cpu_s0,cpu,0,cpu,last.zip,True,5708.138602577172,476.1922813394276,0.0
+B100smoke_cpu_s0,cpu,0,cpu,selected.zip,cross,5708.138602577172,476.1922813394276,0.0

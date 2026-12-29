@@ -76,6 +76,29 @@ measured at 50 Hz with the float policy):
 its DR (plant, friction, accel, obs noise, staleness, theta bias) is the same
 for all platforms: the platforms share the rig and the low-level bitstream,
 only the policy's compute path differs.
+
+Corrected simulator (--tag v3). On 2026-12-25 Simulation/pendulum_env.py changed:
+no sensor age on top of the measured delay (was 4 ms / DR 2-10 ms), an arm
+velocity that ramps within a control step, a joint limit in radians, a 4000-count
+motor encoder, actions that take effect at their exact time, and the motor response
+(MOTOR_RESPONSE_HZ), as a soft position actuator. (The short-lived tag v2 had the
+same response in front of a stiff actuator.) Models trained before that are the
+untagged B50_* / B100_* runs. New ones need a tag, which goes into every name
+(Training/runs/B100v3_naive_s0, B100v3_study, runs/B100v3_naive/...), so old
+and new are never overwritten or mixed. Tagged models are 100 Hz only and use the
+timing measured at 100 Hz (TIMING_100HZ):
+    delay         d_min + Exp(m), m uniform in the measured range, drawn per episode
+    sample period 10 ms + whole 2 ms samples, geometric, scale drawn per episode
+The section "Timing DR" above describes the untagged models. Those counted the
+delay jitter twice: their period jitter is the std of the action -> action
+period, which already contains the change in delay.
+
+    python platform_dr_study.py all --tag v3 --rates 100 --platforms baremetal,cpu
+    python platform_dr_study.py all --tag v3 --rates 100 --naive
+    python platform_dr_study.py rig --tag v3 --rates 100 --naive      # board
+
+The PL needs no timing-DR model: its delay is a constant 0.17 ms without jitter,
+so there is nothing to randomise and it runs the naive model.
 """
 from __future__ import annotations
 
@@ -101,8 +124,6 @@ def rel(p: Path) -> str:
     except ValueError:
         return str(p)
 TRAIN_RUNS = HERE / "Training" / "runs"
-STUDY = HERE / "B50_study"
-MANIFEST = STUDY / "manifest.json"
 RIG_GROUP = "B50_rig"                      # finetune_async: runs/B50_rig/<name>
 
 CONTROL_FREQ = 50.0
@@ -127,12 +148,33 @@ THESIS_TIMING = {
     },
 }
 
+# Measured at 100 Hz with the Q6.9 policies, all 9 runs per platform of B100_naive
+# (naive models) and B100_pivot_naive (eval and train episodes), step_timing.csv.
+#   delay_min_s   1st percentile of the delay without training
+#   delay_exp_s   lowest and highest episode mean of the delay, minus delay_min_s
+#   period_exp_s  the same for the extra sample period (sample -> sample =
+#                 action period - change in delay). Bare metal and the PL never
+#                 miss a sample.
+TIMING_100HZ = {
+    "pl": {"delay_min_s": 0.0001719, "delay_exp_s": (0.0, 0.0), "period_exp_s": (0.0, 0.0)},
+    "baremetal": {"delay_min_s": 0.001796, "delay_exp_s": (0.0, 0.00016),
+                  "period_exp_s": (0.0, 0.0)},
+    "cpu": {"delay_min_s": 0.001972, "delay_exp_s": (0.0001, 0.00426),
+            "period_exp_s": (0.0, 0.00274)},
+}
+TAG = ""                     # --tag: "" = models from before the simulator correction
+
+
+def prefix(hz: float) -> str:
+    """Start of every model, study and rig folder name of one rate."""
+    return f"B{hz:g}{TAG}"
+
+
 # Same task and control rate as Model_*_qat.
 TASK_ARGS = [
     "--pl-numerics", "--domain-randomization", "--net-arch", "256,256",
     "--obs-history-len", "1", "--action-smooth-window", "1",
 ]
-TRAIN_ARGS = [*TASK_ARGS, "--control-freq", f"{CONTROL_FREQ:g}"]
 # The no-timing-DR model: everything else (plant, friction, noise, ...) is randomised
 # as for the platform models. Explicit zeros: unset flags mean the env's defaults
 # (0-20 ms delay, +-5 % period jitter, +-0.1 tick delay jitter).
@@ -141,9 +183,10 @@ NAIVE = "naive"
 # --naive: like no-DR, but the observation staleness is fixed too (the env
 # randomises it 2-10 ms per episode for every model otherwise), so the model
 # sees no timing variation at all. Fixed at the env nominal.
-NAIVE_STALENESS_S = 0.004
+NAIVE_STALENESS_S = 0.004     # untagged models only; tagged: 0 for every model
 NODR_DR = {"delay_min_s": 0.0, "delay_max_s": 0.0, "delay_jitter_s": 0.0, "dt_jitter_frac": 0.0}
 NODR_EPISODES = 10
+RECIPE = {50: (360_000, 20_000), 100: (100_000, 5_000)}   # total steps, checkpoint interval
 FINETUNE_ARGS = ["--episodes", "30", "--dt-jitter-frac", "0.0", "--reset-settle-s", "5",
                  "--eval-learner", "idle"]
 # The PL's control rate is fixed in its bitstream. 50 Hz = FpgaDeployClient's default.
@@ -151,10 +194,15 @@ PL_BITSTREAM = {100: "Deploy/FPGA/FPGA_DEPLOYMENT_100HERTZ.xsa"}
 
 
 def timing_dr(platform: str, hz: float = CONTROL_FREQ) -> dict:
-    """Sim DR settings (seconds / fraction) from the measured timing. The period
-    jitter is a fraction of the control period, so it depends on the rate."""
+    """Sim DR settings from the measured timing. Tagged models: TIMING_100HZ.
+    Untagged (before 2026-12-25): uniform ranges in seconds, period jitter as a
+    fraction of the control period; kept to document those models."""
     if platform in ("nodr", NAIVE):
         return dict(NODR_DR)
+    if TAG:
+        t = TIMING_100HZ[platform]
+        return {**NODR_DR, "delay_min_s": t["delay_min_s"], "delay_max_s": t["delay_min_s"],
+                "delay_exp_s": t["delay_exp_s"], "period_exp_s": t["period_exp_s"]}
     t, e = THESIS_TIMING[platform]["train"], THESIS_TIMING[platform]["eval"]
     s3 = math.sqrt(3.0)
     lo = max(0.0, e["delay_ms"] - 2.0 * e["delay_std_us"] / 1000.0)
@@ -169,22 +217,29 @@ def timing_dr(platform: str, hz: float = CONTROL_FREQ) -> dict:
 
 def dr_args(platform: str, hz: float = CONTROL_FREQ) -> list[str]:
     d = timing_dr(platform, hz)
+    # Always explicit, so the env default cannot change a model silently.
+    if TAG:
+        age = (0.0, 0.0)
+    else:
+        age = (NAIVE_STALENESS_S,) * 2 if platform == NAIVE else (0.002, 0.010)
     return ["--dr-transport-delay-min", repr(d["delay_min_s"]),
             "--dr-transport-delay-max", repr(d["delay_max_s"]),
             "--dr-delay-jitter-s", repr(d["delay_jitter_s"]),
             "--dr-dt-jitter-frac", repr(d["dt_jitter_frac"]),
-            *(["--dr-obs-staleness-min", repr(NAIVE_STALENESS_S),
-               "--dr-obs-staleness-max", repr(NAIVE_STALENESS_S)] if platform == NAIVE else [])]
+            *(x for key, flag in (("delay_exp_s", "--dr-delay-exp-s"),
+                                  ("period_exp_s", "--dr-period-exp-s"))
+              if key in d for x in (flag, *map(repr, d[key]))),
+            "--dr-obs-staleness-min", repr(age[0]), "--dr-obs-staleness-max", repr(age[1])]
 
 
 def run_name(platform: str, seed: int, hz: float = CONTROL_FREQ) -> str:
-    return f"B{hz:g}_{platform}_s{seed}"
+    return f"{prefix(hz)}_{platform}_s{seed}"
 
 
 def train_argv(platform: str, seed: int, a, hz: float = CONTROL_FREQ,
                total_steps: int | None = None, checkpoint_freq: int | None = None) -> list[str]:
-    steps = total_steps or a.total_steps
-    freq = checkpoint_freq or a.checkpoint_freq
+    steps = total_steps or a.total_steps or RECIPE[int(hz)][0]
+    freq = checkpoint_freq or a.checkpoint_freq or RECIPE[int(hz)][1]
     return [*TASK_ARGS, "--control-freq", f"{hz:g}", *dr_args(platform, hz),
             "--total-steps", str(steps), "--seed", str(seed),
             "--eval-freq", str(freq), "--eval-episodes", "20",
@@ -193,20 +248,38 @@ def train_argv(platform: str, seed: int, a, hz: float = CONTROL_FREQ,
 
 
 # --------------------------------------------------------------------------- train
+def write_sim_settings(run: Path, platform: str, hz: float) -> None:
+    """What config.json does not record: the simulator the model was trained in."""
+    from Simulation import pendulum_env as env
+    (run / "sim_settings.json").write_text(json.dumps({
+        "tag": TAG, "trained_for": platform, "dr": timing_dr(platform, hz),
+        "obs_staleness_s": 0.0, "encoder_cpr": env.ENCODER_CPR, "simulator": "2026-12-25",
+        "motor_response_hz": env.MOTOR_RESPONSE_HZ, "motor_response_zeta": env.MOTOR_RESPONSE_ZETA,
+        "dr_motor_response_hz": env.DR_MOTOR_RESPONSE_HZ_RANGE,
+        "dr_motor_response_zeta": env.DR_MOTOR_RESPONSE_ZETA_RANGE,
+        "written": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=2))
+
+
+def train_one(platform: str, seed: int, a, hz: float) -> None:
+    run = TRAIN_RUNS / run_name(platform, seed, hz)
+    if (run / "last.zip").exists():
+        print(f"[train] {run.name}: done, skipping")
+        return
+    if run.exists():
+        stale = run.with_name(f"{run.name}_incomplete_{time.strftime('%Y%m%d_%H%M%S')}")
+        print(f"[train] {run.name}: unfinished folder moved to {stale.name}")
+        run.rename(stale)
+    cmd = [sys.executable, "-m", "Training.train_sac_qat", *train_argv(platform, seed, a, hz)]
+    print(f"\n[train] {run.name}: {' '.join(cmd[1:])}", flush=True)
+    subprocess.run(cmd, cwd=HERE, check=True)
+    write_sim_settings(run, platform, hz)
+
+
 def stage_train(a) -> None:
-    for seed in a.seeds:
-        for plat in a.platforms:
-            run = TRAIN_RUNS / run_name(plat, seed)
-            if (run / "last.zip").exists():
-                print(f"[train] {run.name}: done, skipping")
-                continue
-            if run.exists():
-                stale = run.with_name(f"{run.name}_incomplete_{time.strftime('%Y%m%d_%H%M%S')}")
-                print(f"[train] {run.name}: unfinished folder moved to {stale.name}")
-                run.rename(stale)
-            cmd = [sys.executable, "-m", "Training.train_sac_qat", *train_argv(plat, seed, a)]
-            print(f"\n[train] {run.name}: {' '.join(cmd[1:])}", flush=True)
-            subprocess.run(cmd, cwd=HERE, check=True)
+    for hz in sorted(a.rates):
+        for seed in a.seeds:
+            for plat in a.platforms:
+                train_one(plat, seed, a, hz)
 
 
 # --------------------------------------------------------------------------- select
@@ -254,25 +327,38 @@ def _score(job) -> dict:
             "return_std": float(np.std(rets)), "upright": float(np.mean(ups))}
 
 
+def _set_tag(tag: str) -> None:
+    global TAG
+    TAG = tag
+
+
 def _pool_map(jobs, workers: int):
     from concurrent.futures import ProcessPoolExecutor
     if workers <= 1:
         return [_score(j) for j in jobs]
-    with ProcessPoolExecutor(max_workers=workers) as ex:
+    # Windows starts workers with a fresh import, so TAG would be "" there and the
+    # policies would be scored under the old, untagged timing. Hand it over.
+    with ProcessPoolExecutor(max_workers=workers, initializer=_set_tag, initargs=(TAG,)) as ex:
         return list(ex.map(_score, jobs))
 
 
 def stage_select(a) -> None:
-    STUDY.mkdir(exist_ok=True)
+    for hz in sorted(a.rates):
+        select_rate(a, hz)
+
+
+def select_rate(a, hz: int) -> None:
+    study = HERE / f"{prefix(hz)}_study"
+    study.mkdir(exist_ok=True)
     runs = []
     for seed in a.seeds:
         for plat in a.platforms:
-            run = TRAIN_RUNS / run_name(plat, seed)
+            run = TRAIN_RUNS / run_name(plat, seed, hz)
             if not (run / "last.zip").exists():
                 raise SystemExit(f"[select] {run.name} is not trained yet (run the train stage)")
             runs.append((plat, seed, run))
 
-    jobs = [(c, plat, seed, a) for plat, seed, run in runs for c in _candidates(run)]
+    jobs = [(c, plat, seed, a, hz) for plat, seed, run in runs for c in _candidates(run)]
     print(f"[select] scoring {len(jobs)} checkpoints x {a.select_episodes} episodes "
           f"on {a.workers} workers", flush=True)
     scores = _pool_map(jobs, a.workers)
@@ -292,15 +378,15 @@ def stage_select(a) -> None:
                              **{k: s[k] for k in ("return", "return_std", "upright")}))
 
     # specialisation table: every selected model under every platform's DR
-    cross_jobs = [(selected[(p, s)], env_p, s, a) for p, s, _ in runs for env_p in a.platforms]
+    cross_jobs = [(selected[(p, s)], env_p, s, a, hz) for p, s, _ in runs for env_p in a.platforms]
     print(f"[select] cross table: {len(cross_jobs)} model x platform evaluations", flush=True)
     cross = _pool_map(cross_jobs, a.workers)
     for (p, s, _), c in zip([(p, s, r) for p, s, r in runs for _ in a.platforms], cross):
-        rows.append(dict(run=run_name(p, s), platform=p, seed=s, env=c["env"],
+        rows.append(dict(run=run_name(p, s, hz), platform=p, seed=s, env=c["env"],
                          checkpoint="selected.zip", selected="cross",
                          **{k: c[k] for k in ("return", "return_std", "upright")}))
 
-    with open(STUDY / "selection.csv", "w", newline="") as f:
+    with open(study / "selection.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
@@ -318,19 +404,20 @@ def stage_select(a) -> None:
         print(f"  {p:>10s}  " + "".join(f"{v:12.0f}" for v in vals))
 
     manifest = {
-        "control_freq_hz": CONTROL_FREQ,
-        "timing_source": "timings.csv (thesis, 50 Hz, float policy)",
-        "timing": THESIS_TIMING,
-        "dr": {p: timing_dr(p) for p in a.platforms},
-        "train_args": TRAIN_ARGS, "total_steps": a.total_steps,
+        "control_freq_hz": hz, "tag": TAG,
+        "timing_source": "B100_naive + B100_pivot_naive step_timing.csv (100 Hz, Q6.9)",
+        "timing": TIMING_100HZ,
+        "dr": {p: timing_dr(p, hz) for p in a.platforms},
+        "train_args": train_argv(a.platforms[0], a.seeds[0], a, hz),
         "select_episodes": a.select_episodes, "seeds": a.seeds,
         "models": [{"platform": p, "seed": s,
-                    "run": f"Training/runs/{run_name(p, s)}",   # posix: read on the board
+                    "run": f"Training/runs/{run_name(p, s, hz)}",   # posix: read on the board
                     "checkpoint": "selected.zip"} for p, s, _ in runs],
         "created": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    MANIFEST.write_text(json.dumps(manifest, indent=2))
-    print(f"\n[select] wrote {MANIFEST.relative_to(HERE)} and selection.csv")
+    manifest_path = study / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+    print(f"\n[select] wrote {manifest_path.relative_to(HERE)} and selection.csv")
 
 
 # --------------------------------------------------------------------------- rig
@@ -352,7 +439,7 @@ def stage_rig(a, extra: list[str]) -> int:
     jobs = []
     for hz in sorted(a.rates):
         models = [{"platform": p, "seed": s, "hz": hz,
-                   "run": f"Training/runs/B{hz}_{p}_s{s}"} for s in a.seeds for p in platforms]
+                   "run": f"Training/runs/{run_name(p, s, hz)}"} for s in a.seeds for p in platforms]
         jobs += rig_order(models, a.seeds, platforms)
     problems = []
     for m in jobs:                              # check everything before the motor moves
@@ -369,7 +456,7 @@ def stage_rig(a, extra: list[str]) -> int:
 
     failed = []
     for m in jobs:
-        group = f"B{m['hz']}_rig"
+        group = f"{prefix(m['hz'])}_rig"
         name = f"{m['platform']}_s{m['seed']}"
         label = f"{group}/{name}"
         out = HERE / "runs" / group / name
@@ -398,8 +485,8 @@ def stage_rig(a, extra: list[str]) -> int:
 def rig_dir(hz: int) -> Path | None:
     """runs/B<hz>_rig on the board; SIM_REAL/ or this folder where results are kept after."""
     for root in (HERE / "runs", HERE / "SIM_REAL", HERE):
-        if (root / f"B{hz}_rig").is_dir():
-            return root / f"B{hz}_rig"
+        if (root / f"{prefix(hz)}_rig").is_dir():
+            return root / f"{prefix(hz)}_rig"
     return None
 
 
@@ -412,7 +499,7 @@ def stage_summary(a) -> None:
     found = {hz: rig_dir(hz) for hz in sorted(a.rates)}
     for hz, d in found.items():
         if d is None:
-            print(f"[summary] {hz} Hz: no runs (looked for runs/B{hz}_rig and SIM_REAL/B{hz}_rig)")
+            print(f"[summary] {hz} Hz: no runs (looked for runs/{prefix(hz)}_rig and SIM_REAL/{prefix(hz)}_rig)")
     found = {hz: d for hz, d in found.items() if d is not None}
     if not found:
         raise SystemExit("no rig runs to summarise")
@@ -457,51 +544,16 @@ def _read_json(path: Path) -> dict:
     return json.loads(path.read_text()) if path.exists() else {}
 
 
-def matched_recipe(hz: int, seed: int) -> tuple[int, int]:
-    """(total steps, checkpoint interval) of the platform models of that rate and
-    seed, read from their checkpoints: config.json does not record them, and the
-    50 and 100 Hz models were trained for different lengths."""
-    import zipfile
-    found = set()
-    for plat in PLATFORMS:
-        run = TRAIN_RUNS / run_name(plat, seed, hz)
-        if not (run / "last.zip").exists():
-            continue
-        steps = json.loads(zipfile.ZipFile(run / "last.zip").read("data"))["num_timesteps"]
-        ck = sorted(int(p.stem.split("_")[1]) for p in (run / "checkpoints").glob("sac_*_steps.zip"))
-        freq = min(b - c for c, b in zip(ck, ck[1:])) if len(ck) > 1 else (ck[0] if ck else steps)
-        found.add((int(steps), int(freq)))
-    if not found:
-        raise SystemExit(f"[nodr] no trained B{hz}_<platform>_s{seed} model to copy the "
-                         "training length from (train the platform models first)")
-    if len(found) > 1:
-        print(f"[nodr] note: B{hz}_*_s{seed} differ in length {sorted(found)}; using the longest")
-    return max(found)
-
-
 def stage_train_nodr(a) -> None:
     for hz in sorted(a.rates):
         for seed in a.seeds:
-            run = TRAIN_RUNS / run_name(NODR, seed, hz)
-            if (run / "last.zip").exists():
-                print(f"[train] {run.name}: done, skipping")
-                continue
-            if run.exists():
-                stale = run.with_name(f"{run.name}_incomplete_{time.strftime('%Y%m%d_%H%M%S')}")
-                print(f"[train] {run.name}: unfinished folder moved to {stale.name}")
-                run.rename(stale)
-            steps, freq = matched_recipe(hz, seed)
-            cmd = [sys.executable, "-m", "Training.train_sac_qat",
-                   *train_argv(NODR, seed, a, hz, steps, freq)]
-            print(f"\n[train] {run.name} ({steps} steps, as B{hz}_*_s{seed}): "
-                  f"{' '.join(cmd[1:])}", flush=True)
-            subprocess.run(cmd, cwd=HERE, check=True)
+            train_one(NODR, seed, a, hz)
 
 
 def stage_select_nodr(a) -> None:
     platforms = [p for p in PLATFORMS if p in a.platforms]
     for hz in sorted(a.rates):
-        study = HERE / f"B{hz}_{NODR}_study"
+        study = HERE / f"{prefix(hz)}_{NODR}_study"
         runs = []
         for seed in a.seeds:
             run = TRAIN_RUNS / run_name(NODR, seed, hz)
@@ -564,11 +616,13 @@ def nodr_jobs(a) -> list[dict]:
             rot = platforms[k % len(platforms):] + platforms[:k % len(platforms)]
             for i, plat in enumerate(rot):
                 kinds = ("matched", NODR) if (k + i) % 2 == 0 else (NODR, "matched")
+                if TAG and plat == "pl":      # nothing to randomise: no PL timing-DR model
+                    kinds = (NODR,)
                 for kind in kinds:
                     src = run_name(NODR if kind == NODR else plat, seed, hz)
                     jobs.append({"hz": hz, "seed": seed, "platform": plat, "kind": kind,
                                  "run": f"Training/runs/{src}",
-                                 "label": f"B{hz}_{NODR}/{kind}_on_{plat}_s{seed}"})
+                                 "label": f"{prefix(hz)}_{NODR}/{kind}_on_{plat}_s{seed}"})
     return jobs
 
 
@@ -619,10 +673,10 @@ def stage_rig_nodr(a, extra: list[str]) -> int:
 def stage_summary_nodr(a) -> None:
     shown = 0
     for hz in sorted(a.rates):
-        folder = next((r / f"B{hz}_{NODR}" for r in (HERE / "runs", HERE / "SIM_REAL")
-                       if (r / f"B{hz}_{NODR}").is_dir()), None)
+        folder = next((r / f"{prefix(hz)}_{NODR}" for r in (HERE / "runs", HERE / "SIM_REAL")
+                       if (r / f"{prefix(hz)}_{NODR}").is_dir()), None)
         if folder is None:
-            print(f"[summary] {hz} Hz: no runs (looked for runs/B{hz}_{NODR} and SIM_REAL/B{hz}_{NODR})")
+            print(f"[summary] {hz} Hz: no runs (looked for runs/{prefix(hz)}_{NODR} and SIM_REAL/{prefix(hz)}_{NODR})")
             continue
         shown += 1
         res = {}                                   # (kind, platform, seed) -> stats
@@ -677,16 +731,21 @@ def main(argv=None) -> int:
                    help="show = print the per-platform DR and commands, run nothing")
     p.add_argument("--seeds", type=lambda s: [int(x) for x in s.split(",")], default=[0, 1, 2])
     p.add_argument("--platforms", type=lambda s: s.split(","), default=list(PLATFORMS))
-    p.add_argument("--total-steps", type=int, default=360_000)
-    p.add_argument("--checkpoint-freq", type=int, default=20_000,
-                   help="checkpoint (= selection candidate) and periodic eval interval")
+    p.add_argument("--total-steps", type=int, default=None,
+                   help="default 360000 at 50 Hz, 100000 at 100 Hz")
+    p.add_argument("--checkpoint-freq", type=int, default=None,
+                   help="default 20000 at 50 Hz, 5000 at 100 Hz: checkpoint (= selection candidate) and periodic eval interval")
     p.add_argument("--rates", type=lambda s: [int(x) for x in s.split(",")], default=[50],
-                   help="[rig, summary; with --nodr every stage] which models: 50 (default), "
+                   help="which models: 50 (default), "
                         "100, or 50,100 (50 Hz first)")
+    p.add_argument("--tag", default="",
+                   help="study tag in every folder name, e.g. v3 = the corrected simulator. "
+                        "Required to train or select; empty = the runs from before")
     p.add_argument("--nodr", action="store_true",
                    help="the no-timing-DR comparison instead of the platform study (see above)")
     p.add_argument("--naive", action="store_true",
-                   help="with --nodr (implied): also fix the observation staleness at "
+                   help="with --nodr (implied): no timing variation at all. Untagged models "
+                        "only: also fix the observation staleness at "
                         f"{NAIVE_STALENESS_S * 1e3:g} ms instead of the 2-10 ms every model "
                         "is trained with; models B<rate>_naive_s<seed>, runs B<rate>_naive")
     p.add_argument("--nodr-episodes", type=int, default=NODR_EPISODES,
@@ -704,6 +763,15 @@ def main(argv=None) -> int:
         p.error(f"unrecognised arguments {extra} (extra arguments are passed to "
                 "finetune_async.py in the rig stage only)")
 
+    global TAG
+    TAG = a.tag
+    if TAG and not TAG.isalnum():
+        p.error("--tag takes letters and digits only")
+    if a.stage in ("all", "train", "select") and not TAG:
+        p.error("the simulator changed on 2026-12-25: training or selecting needs a new "
+                "--tag (e.g. --tag v3), so the older models are not mixed with it")
+    if TAG and a.rates != [100]:
+        p.error("tagged models exist at 100 Hz only (timing measured there): add --rates 100")
     if a.naive:
         global NODR
         NODR, a.nodr = NAIVE, True
@@ -711,13 +779,8 @@ def main(argv=None) -> int:
         if a.stage == "show":
             for hz in sorted(a.rates):
                 for seed in a.seeds:
-                    try:
-                        steps, freq = matched_recipe(hz, seed)
-                    except SystemExit as e:
-                        print(e)
-                        continue
                     print(f"python -m Training.train_sac_qat "
-                          f"{' '.join(train_argv(NODR, seed, a, hz, steps, freq))}")
+                          f"{' '.join(train_argv(NODR, seed, a, hz))}")
             for m in nodr_jobs(a):
                 print(f"{m['label']}: python {' '.join(nodr_cmd(m, a, extra)[1:])}")
             return 0
@@ -730,17 +793,21 @@ def main(argv=None) -> int:
         if a.stage == "summary":
             stage_summary_nodr(a)
         return 0
-    if a.stage in ("all", "train", "select") and a.rates != [50]:
-        p.error("train/select of the platform models is 50 Hz only (the B100 models were "
-                "trained earlier); --rates applies to rig and summary, or to --nodr")
     if a.stage == "show":
+        hz = a.rates[0]
         for plat in a.platforms:
-            d = timing_dr(plat)
-            print(f"{plat:10s} delay {d['delay_min_s']*1e3:.3f}-{d['delay_max_s']*1e3:.3f} ms, "
+            d = timing_dr(plat, hz)
+            if TAG:
+                print(f"{plat:10s} delay {d['delay_min_s']*1e3:.3f} ms + Exp(mean "
+                      f"{d['delay_exp_s'][0]*1e3:.3f}-{d['delay_exp_s'][1]*1e3:.3f} ms), "
+                      f"sample period 10 ms + Exp(mean {d['period_exp_s'][0]*1e3:.2f}-"
+                      f"{d['period_exp_s'][1]*1e3:.2f} ms) in 2 ms samples")
+            else:
+                print(f"{plat:10s} delay {d['delay_min_s']*1e3:.3f}-{d['delay_max_s']*1e3:.3f} ms, "
                   f"delay jitter +-{d['delay_jitter_s']*1e3:.3f} ms, "
                   f"period jitter +-{100*d['dt_jitter_frac']:.2f} %")
             print(f"           python -m Training.train_sac_qat "
-                  f"{' '.join(train_argv(plat, a.seeds[0], a))}")
+                  f"{' '.join(train_argv(plat, a.seeds[0], a, hz))}")
         return 0
     if a.stage in ("all", "train"):
         stage_train(a)

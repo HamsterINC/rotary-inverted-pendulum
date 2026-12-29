@@ -76,7 +76,7 @@ JUMP_RAD = 0.5                      # angle change not explained by the velocity
 
 # --------------------------------------------------------------------------- helpers
 def group_name(a, hz: int) -> str:
-    return f"B{hz}_{a.group}" + ("_fixed" if a.fixed else "")
+    return f"{study.prefix(hz)}_{a.group}" + ("_fixed" if a.fixed else "")
 
 
 def read_json(path: Path) -> dict:
@@ -88,7 +88,7 @@ def finished(run: Path, episodes: int) -> bool:
     return read_json(run / "run_summary.json").get("episodes", 0) >= episodes
 
 
-CLEAN_GROUP = {"dr": "B{hz}_rig", "nodr": "B{hz}_clean_no_dr", "naive": "B{hz}_clean_naive"}
+CLEAN_GROUP = {"dr": "{pre}_rig", "nodr": "{pre}_clean_no_dr", "naive": "{pre}_clean_naive"}
 
 
 def model_kind(a) -> str:
@@ -100,7 +100,7 @@ def model_run(a, plat: str, seed: int, hz: int) -> str:
     observation-staleness randomisation), run on every platform; otherwise each
     platform's own model, trained with that platform's timing."""
     kind = model_kind(a)
-    return f"B{hz}_{kind}_s{seed}" if kind != "dr" else f"B{hz}_{plat}_s{seed}"
+    return study.run_name(kind if kind != "dr" else plat, seed, hz)
 
 
 def run_plan(a) -> list[dict]:
@@ -240,7 +240,8 @@ def stage_rig(a, extra: list[str]) -> int:
     rates = "" if a.rates == [50] else " --rates " + ",".join(map(str, sorted(a.rates)))
     print(f"\nFailed: {', '.join(failed)}" if failed else
           "\nAll runs done. Next: python disturbance_study.py summary"
-          + (" --fixed" if a.fixed else "") + rates)
+          + (" --fixed" if a.fixed else "") + rates
+          + (f" --tag {study.TAG}" if study.TAG else ""))
     return 1 if failed else 0
 
 
@@ -308,12 +309,12 @@ def stage_summary(a) -> int:
     rows = []
     for hz, dist in found.items():
         clean = (find_group(a.clean) if a.clean else
-                 find_group(CLEAN_GROUP[model_kind(a)].format(hz=hz))
+                 find_group(CLEAN_GROUP[model_kind(a)].format(pre=study.prefix(hz)))
                  if model_kind(a) != "dr" else study.rig_dir(hz))
         print(f"\n========== {hz} Hz ==========")
         if clean is None:
             print(f"note: no clean runs found "
-                  f"({a.clean or CLEAN_GROUP[model_kind(a)].format(hz=hz)}); "
+                  f"({a.clean or CLEAN_GROUP[model_kind(a)].format(pre=study.prefix(hz))}); "
                   "showing the disturbed runs only")
         print(f"Clean: {study.rel(clean) if clean else '-'}   "
               f"Disturbed: {study.rel(dist)}")
@@ -395,6 +396,9 @@ def main(argv=None) -> int:
                         "(default: B<rate>_disturbance)")
     p.add_argument("--no-clean", action="store_true",
                    help="[summary] show only the disturbed runs, no clean comparison")
+    p.add_argument("--tag", default="",
+                   help="model tag as in platform_dr_study.py (v3 = corrected simulator); "
+                        "empty = the older models")
     p.add_argument("--clean", default=None,
                    help="[summary] undisturbed runs: folder, or group in runs/ or "
                         "SIM_REAL/ (default: B<rate>_rig)")
@@ -402,6 +406,7 @@ def main(argv=None) -> int:
                    help="[summary] episodes used per run (default: --episodes)")
     p.add_argument("--out", type=Path, default=None, help="[summary] also write a CSV")
     a, extra = p.parse_known_args(argv)
+    study.TAG = a.tag
     if a.naive and a.nodr:
         p.error("--naive and --nodr are different models: pick one")
     bad = [x for x in a.platforms if x not in study.PLATFORMS]

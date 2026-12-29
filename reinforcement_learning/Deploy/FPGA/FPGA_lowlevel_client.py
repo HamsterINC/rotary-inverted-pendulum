@@ -31,7 +31,12 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from pynq import Overlay, MMIO
+from pynq import MMIO
+
+try:
+    from Deploy.FPGA.pl_overlay import open_overlay
+except ImportError:                       # run from inside Deploy/FPGA
+    from pl_overlay import open_overlay
 
 # AXI GPIO register offsets
 GPIO_CH1_DATA_OFFSET = 0x0000
@@ -167,7 +172,7 @@ class FpgaLowLevelClient:
     def __init__(
         self,
         bitstream_path: str | Path = "/home/xilinx/jupyter_notebooks/RIP/rotary-inverted-pendulum/reinforcement_learning/Deploy/FPGA/low_level_client_model1.xsa",
-        download: bool = True,
+        download: bool = True,       # flash unless the PL already runs this file (pl_overlay.py)
         pos_frac_bits: int = 12,     # Q3.12 rad
         vel_frac_bits: int = 7,      # Q9.7  rad/s
         accel_frac_bits: int = 9,    # Q8.8  normalised action
@@ -176,6 +181,7 @@ class FpgaLowLevelClient:
         measure_timing: bool = True, # read axi_gpio_meas after every accel strobe
         port: str | None = None,     # compatibility shim
         baud: int | None = None,     # compatibility shim
+        force_download: bool = False, # flash without checking
     ):
         self.clock_frequency = 1e8
         self.pos_frac_bits = pos_frac_bits
@@ -188,14 +194,13 @@ class FpgaLowLevelClient:
         if not bit_path.exists():
             raise FileNotFoundError(f"Hardware bitstream/XSA not found at: {bit_path}")
 
-        print(f"Programming FPGA overlay from: {bit_path.name} (download={download})")
         # PYNQ's device probe calls asyncio.get_event_loop(), which fails in a
         # non-main thread that has no loop yet; give such a thread its own.
         try:
             asyncio.get_event_loop()
         except RuntimeError:
             asyncio.set_event_loop(asyncio.new_event_loop())
-        self.ol = Overlay(str(bit_path), download=download)
+        self.ol, reused = open_overlay(bit_path, download, force_download)
 
         try:
             gpio_step_addr = self.ol.ip_dict["axi_gpio_step"]["phys_addr"]
@@ -240,6 +245,8 @@ class FpgaLowLevelClient:
         # Known-safe initial state, like main() in the C firmware.
         self._hal_write_accel_raw(0)
         self._hal_write_ctrl(0)
+        if reused:
+            self.tare_pendulum()  # a flash zeroes the encoders here; do the same
         try:
             input("Home both encoders and then press enter.")
         except EOFError:

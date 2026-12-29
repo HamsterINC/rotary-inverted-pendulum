@@ -1,0 +1,111 @@
+{
+  "control_freq_hz": 100,
+  "tag": "v2",
+  "timing_source": "B100_naive + B100_pivot_naive step_timing.csv (100 Hz, Q6.9)",
+  "timing": {
+    "pl": {
+      "delay_min_s": 0.0001719,
+      "delay_exp_s": [
+        0.0,
+        0.0
+      ],
+      "period_exp_s": [
+        0.0,
+        0.0
+      ]
+    },
+    "baremetal": {
+      "delay_min_s": 0.001796,
+      "delay_exp_s": [
+        0.0,
+        0.00016
+      ],
+      "period_exp_s": [
+        0.0,
+        0.0
+      ]
+    },
+    "cpu": {
+      "delay_min_s": 0.001972,
+      "delay_exp_s": [
+        0.0001,
+        0.00426
+      ],
+      "period_exp_s": [
+        0.0,
+        0.00274
+      ]
+    }
+  },
+  "dr": {
+    "cpu": {
+      "delay_min_s": 0.001972,
+      "delay_max_s": 0.001972,
+      "delay_jitter_s": 0.0,
+      "dt_jitter_frac": 0.0,
+      "delay_exp_s": [
+        0.0001,
+        0.00426
+      ],
+      "period_exp_s": [
+        0.0,
+        0.00274
+      ]
+    }
+  },
+  "train_args": [
+    "--pl-numerics",
+    "--domain-randomization",
+    "--net-arch",
+    "256,256",
+    "--obs-history-len",
+    "1",
+    "--action-smooth-window",
+    "1",
+    "--control-freq",
+    "100",
+    "--dr-transport-delay-min",
+    "0.001972",
+    "--dr-transport-delay-max",
+    "0.001972",
+    "--dr-delay-jitter-s",
+    "0.0",
+    "--dr-dt-jitter-frac",
+    "0.0",
+    "--dr-delay-exp-s",
+    "0.0001",
+    "0.00426",
+    "--dr-period-exp-s",
+    "0.0",
+    "0.00274",
+    "--dr-obs-staleness-min",
+    "0.0",
+    "--dr-obs-staleness-max",
+    "0.0",
+    "--total-steps",
+    "100000",
+    "--seed",
+    "0",
+    "--eval-freq",
+    "5000",
+    "--eval-episodes",
+    "20",
+    "--checkpoint-freq",
+    "5000",
+    "--run-name",
+    "B100v2_cpu_s0"
+  ],
+  "select_episodes": 50,
+  "seeds": [
+    0
+  ],
+  "models": [
+    {
+      "platform": "cpu",
+      "seed": 0,
+      "run": "Training/runs/B100v2_cpu_s0",
+      "checkpoint": "selected.zip"
+    }
+  ],
+  "created": "2026-12-25 16:18:37"
+}

@@ -3,7 +3,7 @@ from the system-identification fits in a per-rig sysid_params_*.json.
 
 Geometry (Furuta pendulum):
     - Arm rotates about a vertical axis, driven by a stepper that is modelled
-      as a stiff PD position actuator tracking an integrated command path.
+      as a soft PD position actuator tracking an integrated command path.
     - Pendulum hinges at the end of the arm, free-swinging in the vertical
       plane perpendicular to the arm direction. Hangs straight down at rest.
 
@@ -51,27 +51,6 @@ from Simulation.pendulum_geometry import (
     PENDULUM_MASS_KG,
 )
 from Training.reward import RewardWeights, compute_reward
-
-
-class FractionalDelay:
-    """Pure transport delay of a float number of control ticks
-    (linear interpolation between buffered samples). Unity gain at all
-    frequencies, no IIR tail."""
-
-    def __init__(self, action_dim: int, max_delay_steps: int = 8):
-        self.n = max_delay_steps + 2
-        self.buf = np.zeros((self.n, action_dim))
-
-    def reset(self, a0):
-        self.buf[:] = a0  # prefill: no startup transient
-
-    def step(self, a, delay_steps: float):
-        self.buf = np.roll(self.buf, 1, axis=0)
-        self.buf[0] = a
-        d = float(np.clip(delay_steps, 0.0, self.n - 2))
-        i = int(d)
-        f = d - i
-        return (1.0 - f) * self.buf[i] + f * self.buf[i + 1]
 
 
 HERE = Path(__file__).resolve().parents[1]
@@ -136,20 +115,21 @@ def _apply_norm(spec, x: float) -> float:
 # the OnShape CAD + a kitchen scale; 65 mm arm, 30 g, COM at 35 mm).
 GRAVITY = 9.81
 
-# Pendulum-angle encoder: AS5047P, 14-bit (16384 counts/rev), read over SPI.
+# Both encoders of the FPGA rig: AS5047P on the ABI interface, x4 decoded to 4000
+# counts/rev in the PL (calc_state_2.sv, CPR and MOT_ENC_DIR). Until 2026-12-14
+# the pendulum was simulated with 16384 counts (the SPI resolution) and until
+# 2026-12-25 the motor with 3200 (the step counter of the serial rig).
 ENCODER_CPR = 4000
 PENDULUM_LSB_RAD = 2.0 * math.pi / ENCODER_CPR
+MOTOR_LSB_RAD = 2.0 * math.pi / ENCODER_CPR
 MAX_PENDULUM_VEL_RAD_S = 32.0  # Typical max swing-up velocity
 
-# Firmware measurement model (see LowLevelServer.ino). The firmware keeps a
-# 500 Hz ring buffer of encoder samples; GET_STATE returns positions from
-# the newest sample and velocities as (newest − oldest)/Δt over a 5-sample
-# (8 ms) window. Motor position is the step counter (3200 steps/rev); the
-# pendulum is the 14-bit AS5047P. Quantised finite differences over the
-# window reproduce the rig's velocity spikes mechanistically:
-#   ±1 pendulum LSB across the window ≈ 2π/16384 / 8 ms ≈ 0.048 rad/s
-#   ±1 motor step   across the window ≈ 2π/3200  / 8 ms ≈ 0.25  rad/s
-# (the earlier 0.19 rad/s figure was for a 12-bit encoder). Enabled via
+# Measurement model (calc_state_2.sv; the serial rig's firmware does the same).
+# Both encoders are sampled at 500 Hz. Positions come from the newest sample,
+# velocities are (newest - oldest)/dt over a 5-sample (8 ms) window. Quantised
+# finite differences over the window reproduce the rig's velocity steps:
+#   +-1 count across the window = 2 pi/4000 / 8 ms = 0.20 rad/s
+# Enabled via
 # `firmware_obs_model`; when on it feeds the observation.
 #
 # MOTOR_MICROSTEPS must match the firmware: 200 full steps × 16 = 3200
@@ -158,11 +138,13 @@ MAX_PENDULUM_VEL_RAD_S = 32.0  # Typical max swing-up velocity
 MOTOR_MICROSTEPS = 16
 MOTOR_STEP_LSB_RAD = 2.0 * math.pi / (200.0 * MOTOR_MICROSTEPS)
 FIRMWARE_VEL_WINDOW_S = 0.008
-# Age of the state snapshot by the time the host acts on it: encoder sample
-# age (0–2 ms at 500 Hz) plus the GET_STATE serial round-trip. Randomised
-# per episode under DR; fixed nominal otherwise (and in replay).
-OBS_STALENESS_NOMINAL_S = 0.004
-DR_OBS_STALENESS_RANGE_S = (0.002, 0.010)
+# Extra age of the state snapshot, on top of the transport delay. 0 on the FPGA
+# rig: the measured sample -> action delay already starts at the PL sample, so
+# readout and waiting are inside it. (Until 2026-12-25 this was 4 ms, DR 2-10 ms:
+# the GET_STATE serial round trip of the older Arduino/ESP32 rig. For a serial
+# rig pass --dr-obs-staleness-min/--dr-obs-staleness-max explicitly.)
+OBS_STALENESS_NOMINAL_S = 0.0
+DR_OBS_STALENESS_RANGE_S = (0.0, 0.0)
 
 # Pendulum mass / COM / I_com_swing come from `pendulum_geometry.py`,
 # which parses the URDF (single source of truth shared with Julia +
@@ -216,6 +198,21 @@ DR_MOTOR_ACCEL_RANGE_RAD_S2 = (110.0, 190.0)
 # `transport_delay_s` and this range around the result.
 DR_TRANSPORT_DELAY_RANGE_S = (0.0, 0.020)
 
+# Timing randomisation, as used by platform_dr_study.py for the FPGA rig:
+#   delay  (sample -> action)  = d_min + Exp(mean = m_d)
+#   period (sample -> sample)  = 1/rate + 2 ms * floor(Exp(mean = m_p) / 2 ms)
+# with m_d and m_p drawn uniformly once per episode and the Exp once per step.
+# Both ranges come from the platform's measured episodes. Same structure as the
+# literature: a per-episode value plus per-step jitter (Sandha et al. 2021), an
+# exponential addition to the step time whose scale is drawn per episode
+# (Andrychowicz et al. 2018), ranges from measurements (Tan et al. 2018). The
+# period can only get longer: the control loop waits for a PL sample and never
+# acts on an earlier one, so it stretches in whole 2 ms samples.
+# The period here is sample -> sample. The logged "period_ms" is action ->
+# action, which already contains the change in delay: do not use its standard
+# deviation as period jitter on top of the delay jitter.
+PL_SAMPLE_PERIOD_S = 0.002
+
 DR_OBS_NOISE_STD_POS_RAD = 0.005
 # Per-episode pendulum θ-bias: models the rig's static-friction-bounded
 # rest position. At firmware boot the encoder zeros at whatever angle the
@@ -256,6 +253,35 @@ DR_CONTROL_DT_JITTER_FRAC = 0.05        # ±5% jitter on physics steps per contr
 # detent torque that creates a dead zone the position actuator doesn't
 # capture. Bracket includes 0 to maintain backward compatibility.
 DR_MOTOR_FRICTIONLOSS_RANGE_N_M = (0.0, 0.005)
+
+# Motor response: a stepper pulls the arm to its commanded angle like a damped
+# spring, so the arm lags the command and overshoots slightly. This is a soft PD
+# position actuator (see motor_gains), with the arm as its load:
+#   I x'' = kp (x_cmd - x) - kv x',   kp = I wn^2,  kv = 2 zeta wn I
+#   lag at constant speed kv / kp = 2 zeta / wn
+# Fitted by fit_motor_response.py to the logged states and actions of the three PL
+# runs WITHOUT a disturbance (B100_rig/pl_s0-2): 44-52 Hz and 0.5-0.7 per run.
+# That is the DR range; the nominal value is its middle (lag 4.0 ms). Runs with
+# the added weight or the magnet fit lower values too (down to 32 Hz, 0.3). Those
+# are left out on purpose: the disturbances must stay outside what the policy sees
+# in training. This is part of the plant, equal for every policy and platform; it
+# is not timing DR.
+MOTOR_RESPONSE_HZ = 48.0
+MOTOR_RESPONSE_ZETA = 0.6
+DR_MOTOR_RESPONSE_HZ_RANGE = (44.0, 52.0)
+DR_MOTOR_RESPONSE_ZETA_RANGE = (0.5, 0.7)
+
+
+# Arm about the motor axis plus the pendulum mass at the arm tip (nominal), kg.m2.
+MOTOR_LOAD_INERTIA = (ARM_I_COM_SPIN_KG_M2 + ARM_MASS_KG * ARM_COM_M ** 2
+                      + PENDULUM_MASS_KG * ARM_LENGTH_M ** 2)
+
+
+def motor_gains(hz: float, zeta: float) -> tuple[float, float]:
+    """(kp, kv) of the position actuator for this motor response, from the nominal
+    inertia at the motor joint. 48 Hz and 0.6 give 10 N.m/rad and 0.04 N.m.s/rad."""
+    wn = 2.0 * math.pi * hz
+    return MOTOR_LOAD_INERTIA * wn * wn, 2.0 * zeta * wn * MOTOR_LOAD_INERTIA
 
 
 @dataclass(frozen=True)
@@ -309,10 +335,8 @@ def build_mjcf(p: PendulumParams) -> str:
     (length-axis) is near zero. Slight asymmetry doesn't affect 1-DOF swing
     dynamics but keeps MuJoCo's solver well-conditioned.
 
-    Motor model: the real stepper, when engaged, holds its commanded
-    position essentially rigidly against the tiny reaction torque from the
-    swinging pendulum. We model this with a stiff position actuator
-    (kp=200, critically damped against the full motor-joint inertia).
+    Motor model: a soft position actuator with the response of the stepper
+    (motor_gains). The env sets its gains again at every reset.
     """
     m = p.pendulum_mass_kg
     d = p.pendulum_com_m
@@ -326,29 +350,17 @@ def build_mjcf(p: PendulumParams) -> str:
     # pendulum_geometry (cross-validated against the sysid free-swing period).
     arm_I = ARM_I_COM_SPIN_KG_M2
 
-    # PD position-actuator gains. The motor joint sees the FULL effective
-    # inertia (arm parallel-axis + pendulum mass at arm tip + pendulum
-    # self-inertia about its own joint), not just arm_I; kv is critical
-    # damping against that inertia.
-    #
-    # kp models the stepper's stiffness: a near-RIGID position source whose
-    # holding torque (~0.4 N·m) dwarfs the pendulum's reaction torque
-    # (~0.02 N·m). The historical "kp >= 200 destabilises the integrator"
-    # ceiling was not a timestep limit but the control-rate STAIRCASE target
-    # hammering the servo; with the target interpolated at substep resolution
-    # (see step()), kp=200 is stable under implicitfast at the 1 ms timestep.
-    I_arm_about_motor = arm_I + ARM_MASS_KG * ARM_COM_M ** 2
-    I_pen_at_arm_tip  = p.pendulum_mass_kg * ARM_LENGTH_M ** 2
-    I_pen_self        = p.pendulum_mass_kg * p.pendulum_com_m ** 2 + I_com_swing
-    I_motor_joint     = I_arm_about_motor + I_pen_at_arm_tip + I_pen_self
-    kp = 200.0
-    kv = 2.0 * math.sqrt(kp * I_motor_joint)  # critical damping
+    kp, kv = motor_gains(MOTOR_RESPONSE_HZ, MOTOR_RESPONSE_ZETA)
 
     # ctrlrange spans the HARD limit (not the safe limit) because the
     # firmware's rail brake lets the commanded path overshoot ±125° slightly
     # before it turns around; see step().
+    # angle="radian": MJCF defaults to degrees, which turned the +-135 deg range
+    # of motor_joint into +-2.36 deg. The arm then worked against its joint limit
+    # everywhere and sat up to 2.5 deg off its command (fixed 2026-12-25).
     return f"""<?xml version="1.0"?>
 <mujoco model="rotary_inverted_pendulum">
+  <compiler angle="radian"/>
   <option timestep="0.001" gravity="0 0 -{GRAVITY}" integrator="implicitfast"/>
 
   <default>
@@ -443,6 +455,11 @@ class RotaryInvertedPendulumEnv(gym.Env):
         firmware_obs_model: bool = False,
         obs_staleness_s: float | None = None,  # None → OBS_STALENESS_NOMINAL_S
         dr_obs_staleness_range_s: tuple[float, float] | None = None,
+        # Range of the per-episode MEAN of the exponential extra delay / extra
+        # sample period (s, DR only); see PL_SAMPLE_PERIOD_S. None: no extra.
+        motor_response: bool = True,   # False: the arm follows its command exactly
+        dr_delay_exp_range_s: tuple[float, float] | None = None,
+        dr_period_exp_range_s: tuple[float, float] | None = None,
         # Weights tuned for the standard quadratic-cost reward (see _reward).
         reward_motor_pos_weight: float = 0.5,    # at motor safety limit (±125°): ~2.4
         reward_motor_vel_weight: float = 0.005,  # at motor_vel ±12 rad/s: ~0.7
@@ -580,7 +597,6 @@ class RotaryInvertedPendulumEnv(gym.Env):
         self._action_smooth_buf: deque = deque(
             [0.0] * self.action_smooth_window, maxlen=self.action_smooth_window
         )
-        self._delay = FractionalDelay(1, max_delay_steps=8)
         self._fixed_transport_delay_s = float(transport_delay_s)
         self._dr_transport_delay_range_s = (
             dr_transport_delay_range_s if dr_transport_delay_range_s is not None
@@ -588,6 +604,14 @@ class RotaryInvertedPendulumEnv(gym.Env):
         )
         self._delay_s = self._fixed_transport_delay_s
         self._delay_jitter_steps = 0.1   # per-tick jitter, in control ticks (DR only)
+        # Mean of the exponential delay / period extras (see PL_SAMPLE_PERIOD_S).
+        self._dr_delay_exp_range_s = dr_delay_exp_range_s or (0.0, 0.0)
+        self._dr_period_exp_range_s = dr_period_exp_range_s or (0.0, 0.0)
+        self.motor_response = bool(motor_response)
+        self._motor_hz, self._motor_zeta = MOTOR_RESPONSE_HZ, MOTOR_RESPONSE_ZETA
+        self._delay_exp_s = 0.0          # sampled per episode
+        self._period_exp_s = 0.0
+        self._reset_command_queue()
         self._dr_delay_jitter_s = (None if dr_delay_jitter_s is None
                                    else float(dr_delay_jitter_s))
         self._kick_ticks_left = 0
@@ -622,6 +646,8 @@ class RotaryInvertedPendulumEnv(gym.Env):
         xml = build_mjcf(self.params)
         self.model = mujoco.MjModel.from_xml_string(xml)
         self.data = mujoco.MjData(self.model)
+
+        self._set_motor_gains()
 
         # Number of physics steps per control step.
         physics_dt = self.model.opt.timestep
@@ -685,6 +711,9 @@ class RotaryInvertedPendulumEnv(gym.Env):
             # Use fixed values supplied at __init__ (or zeros).
             self._motor_max_accel_rad_s2 = self._fixed_motor_max_accel_rad_s2
             self._delay_s = self._fixed_transport_delay_s
+            self._delay_exp_s = self._period_exp_s = 0.0
+            self._motor_hz, self._motor_zeta = MOTOR_RESPONSE_HZ, MOTOR_RESPONSE_ZETA
+            self._set_motor_gains()
             self._noise_std_pos = 0.0
             self._obs_staleness_s = self._fixed_obs_staleness_s
             self.model.opt.gravity[:] = (0.0, 0.0, -GRAVITY)
@@ -704,7 +733,7 @@ class RotaryInvertedPendulumEnv(gym.Env):
 
         # Actuator-chain state (boxcar prefilled so early outputs aren't
         # scaled down by missing samples).
-        self._delay.reset(0.0)
+        self._reset_command_queue()
         self._kick_ticks_left = 0
         self._kick_value = 0.0
         self._action_smooth_buf = deque(
@@ -807,7 +836,12 @@ class RotaryInvertedPendulumEnv(gym.Env):
         # Per-episode motor envelope and residual transport delay (instance
         # overrides if set, module constants otherwise — supports curriculum).
         self._motor_max_accel_rad_s2 = float(rng.uniform(*self._dr_motor_accel_range_rad_s2))
+        self._motor_hz = float(rng.uniform(*DR_MOTOR_RESPONSE_HZ_RANGE))
+        self._motor_zeta = float(rng.uniform(*DR_MOTOR_RESPONSE_ZETA_RANGE))
+        self._set_motor_gains()
         self._delay_s = float(rng.uniform(*self._dr_transport_delay_range_s))
+        self._delay_exp_s = float(rng.uniform(*self._dr_delay_exp_range_s))
+        self._period_exp_s = float(rng.uniform(*self._dr_period_exp_range_s))
         self._noise_std_pos = DR_OBS_NOISE_STD_POS_RAD
 
         # Base tilt: rotate gravity by a random small angle about a random
@@ -844,100 +878,142 @@ class RotaryInvertedPendulumEnv(gym.Env):
         self._kick_value = float(np.clip(value, -1.0, 1.0))
         self._kick_ticks_left = max(0, int(ticks))
 
+    def _set_motor_gains(self) -> None:
+        """Give the position actuator the motor response of this episode."""
+        dt = self.model.opt.timestep
+        if self.motor_response:
+            kp, kv = motor_gains(self._motor_hz, self._motor_zeta)
+            # The force uses q from the start of the physics step, so it also needs
+            # the command from the start. Without this the lag is 1 ms too short.
+            self._ctrl_lead_s = -dt
+        else:
+            # Comparison only: a stiff actuator that follows its command exactly.
+            # Leading ctrl by kv / kp makes the damping act on the velocity error;
+            # minus one step, because the force uses q from the start of the step.
+            kp = 200.0
+            kv = 2.0 * math.sqrt(kp * MOTOR_LOAD_INERTIA)   # critical damping
+            self._ctrl_lead_s = kv / kp - dt
+        self.model.actuator_gainprm[0, 0] = kp
+        self.model.actuator_biasprm[0, 1:3] = -kp, -kv
+
+    def _reset_command_queue(self) -> None:
+        self._sim_t = 0.0                      # start of the current control step
+        self._cmd_active = 0.0                 # action the step generator holds
+        self._cmd_queue: deque = deque()       # (time it takes effect, action)
+
+    def _sample_step_timing(self) -> tuple[int, float]:
+        """This step's length in physics substeps and its sample -> action delay."""
+        dt = self.model.opt.timestep
+        n_sub, delay = self._n_substeps, self._delay_s
+        if not self.domain_randomization:
+            return n_sub, delay
+        rng = self.np_random
+        # Uniform jitter (generic DR; platform_dr_study sets both to 0).
+        # Stochastic rounding so +-jitter fires even when n_substeps is small.
+        if self._dr_control_dt_jitter_frac > 0.0:
+            x = n_sub * (1.0 + float(rng.uniform(
+                -self._dr_control_dt_jitter_frac, self._dr_control_dt_jitter_frac)))
+            lo = int(np.floor(x))
+            n_sub = max(1, lo + int(rng.random() < (x - lo)))
+        jit = (self._delay_jitter_steps * n_sub * dt if self._dr_delay_jitter_s is None
+               else self._dr_delay_jitter_s)
+        if jit > 0.0:
+            delay += float(rng.uniform(-jit, jit))
+        # Exponential extras (measured platform timing, see PL_SAMPLE_PERIOD_S).
+        per_sample = max(1, int(round(PL_SAMPLE_PERIOD_S / dt)))
+        if self._period_exp_s > 0.0:
+            n_sub += per_sample * int(rng.exponential(self._period_exp_s) / PL_SAMPLE_PERIOD_S)
+        if self._delay_exp_s > 0.0:
+            delay += float(rng.exponential(self._delay_exp_s))
+            # The loop acts before it waits for the next sample, so a late action
+            # postpones that sample (it then takes the newest one published).
+            n_sub = max(n_sub, per_sample * int(delay / PL_SAMPLE_PERIOD_S))
+        return n_sub, max(0.0, delay)
+
+    def _command_path(self, n_sub: int, kick: float | None) -> tuple[list, float]:
+        """Command of the position actuator for each physics substep, and the mean
+        action applied. Advances _motor_vel and _motor_target.
+
+        The PL step generator holds the last action until the next one arrives
+        and ramps the velocity with it (accelStepper.sv), so an action takes
+        effect at its own time, also in the middle of a step."""
+        dt = self.model.opt.timestep
+        v_max, a_max = self.max_velocity_rad_s, self._motor_max_accel_rad_s2
+        v, pos = self._motor_vel, self._motor_target
+        ctrl, applied = [], 0.0
+        for k in range(n_sub):
+            t, t_end = self._sim_t + k * dt, self._sim_t + (k + 1) * dt
+            u = 0.0                            # mean action over this substep
+            while self._cmd_queue and self._cmd_queue[0][0] < t_end - 1e-9:
+                t_cmd, a_cmd = self._cmd_queue.popleft()
+                t_cmd = max(t_cmd, t)
+                u += self._cmd_active * (t_cmd - t)
+                self._cmd_active, t = a_cmd, t_cmd
+            u = (u + self._cmd_active * (t_end - t)) / dt
+            if kick is not None:
+                u = kick
+            applied += u / n_sub
+            accel = min(a_max, max(-a_max, u * self.max_accel_rad_s2))
+            # Rail brake: beyond +-125 deg the PL overrides the action with
+            # 150 rad/s2 back to the centre. The arm overshoots by ~v^2/(2a)
+            # (5 deg from 5 rad/s), so it stays clear of the +-135 deg stop.
+            if pos >= MOTOR_SAFE_LIMIT_RAD:
+                accel = -MOTOR_BRAKE_ACCEL_RAD_S2
+            elif pos <= -MOTOR_SAFE_LIMIT_RAD:
+                accel = MOTOR_BRAKE_ACCEL_RAD_S2
+            v_new = min(v_max, max(-v_max, v + accel * dt))
+            pos += 0.5 * (v + v_new) * dt
+            v = v_new
+            if abs(pos) >= MOTOR_LIMIT_RAD:         # against the hard stop
+                pos = math.copysign(MOTOR_LIMIT_RAD, pos)
+            ctrl.append(pos + self._ctrl_lead_s * v)
+        self._motor_vel, self._motor_target = v, pos
+        self._sim_t += n_sub * dt
+        return ctrl, applied
+
     def step(self, action):
         action = float(np.clip(np.asarray(action).flatten()[0], -1.0, 1.0))
 
-        # --- Tick duration first: delay is a time-domain quantity. ---
-        # Stochastic rounding so ±jitter fires even when n_substeps is small.
-        if self.domain_randomization and self._dr_control_dt_jitter_frac > 0.0:
-            jitter = float(self.np_random.uniform(
-                -self._dr_control_dt_jitter_frac, self._dr_control_dt_jitter_frac))
-            x = self._n_substeps * (1.0 + jitter)
-            lo = int(np.floor(x))
-            n_sub = max(1, lo + int(self.np_random.random() < (x - lo)))
-        else:
-            n_sub = self._n_substeps
-        actual_dt_s = n_sub * self.model.opt.timestep
+        # The observation the policy just used was sampled at _sim_t.
+        n_sub, delay_s = self._sample_step_timing()
 
-        # --- 1. Firmware boxcar (matches device; prefilled on reset). ---
+        # --- 1. Boxcar (matches the device; prefilled on reset; 1 = off). ---
         # `action` (raw) still feeds the reward and prev_action.
         self._action_smooth_buf.append(action)
         smoothed_action = sum(self._action_smooth_buf) / self.action_smooth_window
 
-        # --- 2. Residual transport delay (fractional ticks, with jitter). ---
-        d_steps = self._delay_s / actual_dt_s
-        if self.domain_randomization:
-            jit = (self._delay_jitter_steps if self._dr_delay_jitter_s is None
-                   else self._dr_delay_jitter_s / actual_dt_s)
-            if jit > 0.0:
-                d_steps += float(self.np_random.uniform(-jit, jit))
-        lagged_action = float(self._delay.step(smoothed_action, max(0.0, d_steps))[0])
+        # --- 2. The action takes effect delay_s after the sample, in order. ---
+        t_cmd = self._sim_t + delay_s
+        if self._cmd_queue:
+            t_cmd = max(t_cmd, self._cmd_queue[-1][0])
+        self._cmd_queue.append((t_cmd, smoothed_action))
 
-        # --- 3. Disturbance AFTER the delay: full amplitude, no filter echo. ---
+        # --- 3. Disturbance after the delay: full amplitude, no filter echo. ---
+        kick = None
         if self._kick_ticks_left > 0:
-            lagged_action = self._kick_value
+            kick = self._kick_value
             self._kick_ticks_left -= 1
 
-        # --- 4. Accel command -> envelope clip. ---
-        accel_cmd = float(np.clip(
-            lagged_action * self.max_accel_rad_s2,
-            -self._motor_max_accel_rad_s2,
-            self._motor_max_accel_rad_s2,
-        ))
-
-        # --- 5. Firmware rail brake: beyond ±125° (commanded position) the
-        # firmware overrides the host's accel with ±150 rad/s² back toward the
-        # centre. The motor decelerates over a short distance and can overshoot
-        # the safe limit by ~v²/(2a) (≈ 5° from 5 rad/s) rather than stopping
-        # dead, so the hard stop at ±135° is not hit for a cap-speed approach.
-        if self._motor_target >= MOTOR_SAFE_LIMIT_RAD:
-            accel_cmd = -MOTOR_BRAKE_ACCEL_RAD_S2
-        elif self._motor_target <= -MOTOR_SAFE_LIMIT_RAD:
-            accel_cmd = +MOTOR_BRAKE_ACCEL_RAD_S2
-
-        # --- 6. Integrate accel -> capped velocity -> position target. ---
-        self._motor_vel = float(np.clip(
-            self._motor_vel + accel_cmd * actual_dt_s,
-            -self.max_velocity_rad_s,
-            self.max_velocity_rad_s,
-        ))
-        self._motor_target = float(np.clip(
-            self._motor_target + self._motor_vel * actual_dt_s,
-            -MOTOR_LIMIT_RAD,
-            MOTOR_LIMIT_RAD,
-        ))
-        cmd_end = self._motor_target
-
-        # The stepper glides continuously through the control period, so the
-        # PD target is interpolated at substep resolution. Feeding the
-        # tick's final target as a per-tick staircase hammers the stiff servo
-        # with one large impulse per control step.
-        cmd_start = self._prev_cmd_pos
+        # --- 4. Accel -> envelope clip, rail brake -> velocity -> position. ---
+        ctrl_path, lagged_action = self._command_path(n_sub, kick)
 
         if self.firmware_obs_model:
-            # Measurement sources mirror the rig's sensors. MOTOR: the
-            # firmware reads its own step counter — the commanded/executed
-            # trajectory — so the ring stores the commanded path, NOT the
-            # MuJoCo joint (leaking PD tracking error into the measurement
-            # creates a sim-only inner-loop oscillation). PENDULUM: the
-            # AS5047P measures the physical joint, so its channel reads qpos.
+            # Both encoders measure their joint, so the ring stores qpos.
             for k in range(n_sub):
-                cmd_k = cmd_start + (cmd_end - cmd_start) * (k + 1) / n_sub
-                self.data.ctrl[0] = cmd_k
+                self.data.ctrl[0] = ctrl_path[k]
                 mujoco.mj_step(self.model, self.data)
                 self._meas_ring.append((
-                    cmd_k,
+                    float(self.data.qpos[self._motor_qpos_addr]),
                     float(self.data.qpos[self._pen_qpos_addr]),
                 ))
-            # One measurement per control tick, exactly like the host's
-            # GET_STATE.
+            # One measurement per control tick: the sample the policy uses.
             self._capture_measured_state()
         else:
             for k in range(n_sub):
-                self.data.ctrl[0] = cmd_start + (cmd_end - cmd_start) * (k + 1) / n_sub
+                self.data.ctrl[0] = ctrl_path[k]
                 mujoco.mj_step(self.model, self.data)
 
-        self._prev_cmd_pos = cmd_end
+        self._prev_cmd_pos = self._motor_target
         self._step_count += 1
 
         motor_pos_now = float(self.data.qpos[self._motor_qpos_addr])
@@ -956,6 +1032,7 @@ class RotaryInvertedPendulumEnv(gym.Env):
             "motor_vel_cmd": self._motor_vel,
             "motor_max_accel_rad_s2": self._motor_max_accel_rad_s2,
             "transport_delay_s": self._delay_s,
+            "delay_s": delay_s,          # this step's sample -> action delay
             "n_substeps": n_sub,
             "smoothed_action": smoothed_action,
             "lagged_action": lagged_action,
@@ -990,7 +1067,7 @@ class RotaryInvertedPendulumEnv(gym.Env):
     def _capture_measured_state(self) -> None:
         """Model one GET_STATE read from the ring of physics-rate positions.
 
-        Positions are quantised to the step-counter / AS5047P resolution and
+        Positions are quantised to the encoder resolution and
         stale by `_obs_staleness_s`; velocities are finite differences of the
         quantised positions across the firmware's 8 ms window, so the
         LSB-scale spikes emerge from the same mechanism as on the rig.
@@ -1002,8 +1079,8 @@ class RotaryInvertedPendulumEnv(gym.Env):
         idx_old = max(0, idx_new - self._meas_win_substeps)
         m_new, p_new = ring[idx_new]
         m_old, p_old = ring[idx_old]
-        mq_new = round(m_new / MOTOR_STEP_LSB_RAD) * MOTOR_STEP_LSB_RAD
-        mq_old = round(m_old / MOTOR_STEP_LSB_RAD) * MOTOR_STEP_LSB_RAD
+        mq_new = round(m_new / MOTOR_LSB_RAD) * MOTOR_LSB_RAD
+        mq_old = round(m_old / MOTOR_LSB_RAD) * MOTOR_LSB_RAD
         pq_new = round(p_new / PENDULUM_LSB_RAD) * PENDULUM_LSB_RAD
         pq_old = round(p_old / PENDULUM_LSB_RAD) * PENDULUM_LSB_RAD
         span_s = max(1, idx_new - idx_old) * dt_p

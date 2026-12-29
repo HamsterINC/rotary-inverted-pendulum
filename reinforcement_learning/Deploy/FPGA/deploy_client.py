@@ -49,8 +49,10 @@ from typing import NamedTuple
 import numpy as np
 
 try:
+    from Deploy.FPGA.pl_overlay import open_overlay
     from Deploy.FPGA.weight_loader import WEIGHT_BASE, WEIGHT_RANGE, WeightLoader, WeightStatus
 except ImportError:                       # run from inside Deploy/FPGA
+    from pl_overlay import open_overlay
     from weight_loader import WEIGHT_BASE, WEIGHT_RANGE, WeightLoader, WeightStatus
 
 # AXI GPIO register offsets
@@ -210,17 +212,17 @@ class FpgaDeployClient:
     def __init__(
         self,
         bitstream_path: str | Path = "/home/xilinx/jupyter_notebooks/RIP/rotary-inverted-pendulum/reinforcement_learning/Deploy/FPGA/deploy_model1.xsa",
-        download: bool = True,
+        download: bool = True,       # flash unless the PL already runs this file (pl_overlay.py)
         weight_base: int | None = None,
         wait_for_arm: bool = True,
+        force_download: bool = False, # flash without checking
     ):
-        from pynq import MMIO, Overlay
+        from pynq import MMIO
 
         bit_path = Path(bitstream_path).resolve()
         if not bit_path.exists():
             raise FileNotFoundError(f"Hardware bitstream/XSA not found at: {bit_path}")
-        print(f"Programming FPGA overlay from: {bit_path.name} (download={download})")
-        self.ol = Overlay(str(bit_path), download=download)
+        self.ol, reused = open_overlay(bit_path, download, force_download)
 
         try:
             gpio0 = self.ol.ip_dict["axi_gpio_0"]["phys_addr"]   # s1_pos, s1_vel
@@ -247,6 +249,8 @@ class FpgaDeployClient:
         self._explore = False            # kept across engage / policy changes
         # Take control with the motor off; from here on SW1 is only the arm switch.
         self._write_ctrl(CTRL_PS_CONTROL)
+        if reused:
+            self.tare_pendulum()         # a flash zeroes the encoders here; do the same
 
         if wait_for_arm and not self.is_armed():
             try:

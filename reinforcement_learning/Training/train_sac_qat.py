@@ -301,6 +301,8 @@ def _train_env_kwargs(args) -> dict:
         transport_delay_s=args.transport_delay_s,  # used when DR is off
         dr_control_dt_jitter_frac=args.dr_dt_jitter_frac,
         dr_delay_jitter_s=args.dr_delay_jitter_s,
+        dr_delay_exp_range_s=args.dr_delay_exp_s,
+        dr_period_exp_range_s=args.dr_period_exp_s,
         dr_theta_bias_max_rad=args.dr_theta_bias_max_rad,
         upright_reset_frac=args.upright_reset_frac,
     )

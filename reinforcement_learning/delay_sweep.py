@@ -12,8 +12,7 @@ the delay: where does each model start to fail, and does timing DR buy margin?
 Resumable: rows already in sweep.csv are skipped. Keep --workers low next to
 training: every worker loads SB3 + MuJoCo (about 1 GB each).
 
-The delay is the sim's transport delay (pendulum_env FractionalDelay, at most
-8 control ticks = 80 ms at 100 Hz). The marks on the plot are the measured mean
+The delay is the sim's transport delay, sample -> action. The marks on the plot are the measured mean
 delays of the three platforms (platform_dr_study.timing_dr).
 """
 

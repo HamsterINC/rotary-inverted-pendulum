@@ -101,7 +101,8 @@ def _nominal_rig_kwargs(args: argparse.Namespace) -> dict:
     stage-3 rollout reward climbed while the zero-delay eval declined).
 
     - Transport delay: with DR on, the midpoint of the DR range actually used
-      in training (explicit CLI range, else the env default); with DR off, the
+      in training (explicit CLI range, else the env default) plus the middle of
+      the exponential delay's mean range if one is set; with DR off, the
       fixed `--transport-delay-s` the training env uses.
     - Observation staleness: if explicitly randomised, the DR midpoint;
       otherwise the env nominal.
@@ -112,7 +113,7 @@ def _nominal_rig_kwargs(args: argparse.Namespace) -> dict:
             if args.dr_transport_delay_max is not None
             else DR_TRANSPORT_DELAY_RANGE_S
         )
-        delay_s = (lo + hi) / 2.0
+        delay_s = (lo + hi) / 2.0 + sum(args.dr_delay_exp_s or (0.0, 0.0)) / 2.0
     else:
         delay_s = float(args.transport_delay_s)
     kwargs = {"transport_delay_s": delay_s}
@@ -131,6 +132,8 @@ def make_env(
     dr_transport_delay_range_s: tuple[float, float] | None = None,
     dr_control_dt_jitter_frac: float | None = None,
     dr_delay_jitter_s: float | None = None,
+    dr_delay_exp_range_s: tuple[float, float] | None = None,
+    dr_period_exp_range_s: tuple[float, float] | None = None,
     control_freq_hz: float = 50.0,
     max_accel_rad_s2: float = 150.0,
     max_velocity_rad_s: float | None = None,
@@ -167,6 +170,8 @@ def make_env(
             dr_transport_delay_range_s=dr_transport_delay_range_s,
             dr_control_dt_jitter_frac=dr_control_dt_jitter_frac,
             dr_delay_jitter_s=dr_delay_jitter_s,
+            dr_delay_exp_range_s=dr_delay_exp_range_s,
+            dr_period_exp_range_s=dr_period_exp_range_s,
             control_freq_hz=control_freq_hz,
             max_accel_rad_s2=max_accel_rad_s2,
             reward_stillness_bonus_weight=reward_stillness_bonus_weight,
@@ -215,10 +220,8 @@ def train(args: argparse.Namespace) -> Path:
         (args.dr_transport_delay_min, args.dr_transport_delay_max)
         if args.dr_transport_delay_max is not None else None
     )
-    # Opt-in only. The measured rig value is 15.6 ms, outside the env default
-    # range of 2-10 ms, but widening it changes which checkpoint EvalCallback
-    # picks, so the default is left alone until a from-scratch run validates
-    # it. See website/src/content/docs/reference/transport-delay.md.
+    # Opt-in only; the env default is 0 (FPGA rig: the measured delay already
+    # includes the readout). The serial rig measured 15.6 ms. See website/src/content/docs/reference/transport-delay.md.
     dr_stale = (
         (args.dr_obs_staleness_min, args.dr_obs_staleness_max)
         if args.dr_obs_staleness_max is not None else None
@@ -232,6 +235,8 @@ def train(args: argparse.Namespace) -> Path:
         dr_obs_staleness_range_s=dr_stale,
         dr_control_dt_jitter_frac=args.dr_dt_jitter_frac,
         dr_delay_jitter_s=args.dr_delay_jitter_s,
+        dr_delay_exp_range_s=args.dr_delay_exp_s,
+        dr_period_exp_range_s=args.dr_period_exp_s,
         transport_delay_s=args.transport_delay_s,  # used when DR is off
         control_freq_hz=args.control_freq,
         max_accel_rad_s2=args.max_accel_rad_s2,
@@ -504,14 +509,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--dr-accel-max", type=float, default=None,
                    help="upper bound on motor_max_accel_rad_s2. Set this to "
                         "override env defaults.")
-    p.add_argument("--dr-obs-staleness-min", type=float, default=0.002,
+    p.add_argument("--dr-obs-staleness-min", type=float, default=0.0,
                    help="lower bound of the sampled observation staleness (s); "
                         "only used when --dr-obs-staleness-max is given")
     p.add_argument("--dr-obs-staleness-max", type=float, default=None,
                    help="upper bound of the sampled observation staleness (s). "
-                        "Unset keeps the env default 2-10 ms. Measured on the "
-                        "rig: 15.6 ms, so 0.020 covers reality — UNVALIDATED, "
-                        "needs a from-scratch run before becoming the default")
+                        "Unset keeps the env default 0: on the FPGA rig the "
+                        "measured delay already includes the readout. Serial "
+                        "(Arduino/ESP32) rig: measured 15.6 ms")
     p.add_argument("--transport-delay-s", type=float, default=0.0,
                    help="fixed RESIDUAL transport delay (s) applied after the "
                         "firmware boxcar when DR is OFF (and the eval "
@@ -622,7 +627,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                    help="model the firmware measurement pipeline in sim: "
                         "positions quantised to encoder/step resolution, "
                         "velocities finite-differenced over the firmware's "
-                        "8 ms window, snapshot stale by 2–10 ms (DR) — fed "
+                        "8 ms window, plus --dr-obs-staleness-* if set — fed "
                         "to the observation, mirroring the real host's "
                         "GET_STATE read. Sim-only realism knob (obs shape "
                         "unchanged); recorded in config.json so "
@@ -689,6 +694,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                    help="DR: per-tick jitter on the transport delay, uniform "
                         "+-this many seconds (e.g. sqrt(3) x the measured delay "
                         "std of a platform). Default (None): +-0.1 control ticks.")
+    p.add_argument("--dr-delay-exp-s", type=float, nargs=2, default=None,
+                   metavar=("MIN", "MAX"),
+                   help="DR: per-step extra delay, exponential; its mean is drawn "
+                        "per episode from this range (s). See PL_SAMPLE_PERIOD_S in "
+                        "pendulum_env. Default: none")
+    p.add_argument("--dr-period-exp-s", type=float, nargs=2, default=None,
+                   metavar=("MIN", "MAX"),
+                   help="DR: per-step extra SAMPLE period in whole 2 ms samples, "
+                        "exponential; its mean is drawn per episode from this range "
+                        "(s). Default: none")
     p.add_argument("--eval-episodes", type=int, default=5,
                    help="episodes per periodic sim eval (picks best_model.zip)")
     p.add_argument("--eval", default=None,
