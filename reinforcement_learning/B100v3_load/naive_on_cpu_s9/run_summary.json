@@ -1,0 +1,9 @@
+{
+  "inference": "cpu_q",
+  "weight_sync": "continuous",
+  "episodes": 22,
+  "real_transitions": 17600,
+  "grad_steps_total": 520,
+  "grad_per_transition": 0.029545454545454545,
+  "rig_minutes": 4.377212911916649
+}
