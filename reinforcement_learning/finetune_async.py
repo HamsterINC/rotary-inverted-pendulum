@@ -1599,7 +1599,7 @@ def main(argv: list[str] | None = None) -> int:
                                               else args.extra_delay_ms)
                 if args.extra_delay_cycle_ms:
                     cycle = args.extra_delay_cycle_ms
-                    meta["extra_delay_ms"] = cycle[(ep_next - 1) % len(cycle)]
+                    meta["extra_delay_ms"] = cycle[ep_next % len(cycle)]     # ep_next counts from 0
                 calls_running = 0
                 episode_running, running_ep = True, ep_next
                 updates_ep, last_update_grad = 0, -1

@@ -104,7 +104,8 @@ SWEEP_EPISODES = 10                              # per delay
 
 
 def sweep_order(seed: int) -> tuple[float, ...]:
-    """Extra delay of episodes 1, 2 and 3; the later episodes repeat this."""
+    """Extra delay of episodes 1, 2 and 3; the later episodes repeat this. (The first run,
+    seed 0, started one place further: 20, 5, 10. The checks use the measured delay.)"""
     orders = list(itertools.permutations(SWEEP_MS))
     return orders[seed % len(orders)]
 
@@ -116,8 +117,18 @@ def sweep_command(condition: str, seed: int) -> list[str]:
     return cmd + ["--extra-delay-cycle-ms", ",".join(f"{x:g}" for x in sweep_order(seed))]
 
 
+def sweep_delays(run) -> dict[int, float | None]:
+    """episode -> its extra delay as measured, or None if it is not one of SWEEP_MS in every step."""
+    steps: dict[int, list] = {}
+    with open(run / "step_timing.csv", newline="") as f:
+        for r in csv.DictReader(f):
+            steps.setdefault(int(r["episode"]), []).append(load.number(r["delay_ms"]))
+    return {e: next((ms for ms in SWEEP_MS if all(d is not None and abs(d - BASE_MS - ms) <= 0.02
+                                                 for d in v)), None) for e, v in steps.items()}
+
+
 def sweep_check(condition: str, seed: int) -> list[str]:
-    """Unchanged weights, no exploration, and the planned delay in every episode."""
+    """Unchanged weights, no exploration, the right number of episodes per delay, constant delay and period."""
     import torch
     run = load.output(condition, seed)
     if not load.finished(run):
@@ -131,18 +142,15 @@ def sweep_check(condition: str, seed: int) -> list[str]:
     with open(run / "metrics.csv", newline="") as f:
         if any(r["mode"] != "eval" for r in csv.DictReader(f)):
             bad.append("some episodes had exploration noise")
-    order, seen, wrong, period = sweep_order(seed), set(), set(), []
+    delays = sweep_delays(run)
+    wrong = [e for e in range(1, load.EPISODES + 1) if delays.get(e) is None]
+    count = {ms: list(delays.values()).count(ms) for ms in SWEEP_MS}
+    if wrong:
+        bad.append(f"wrong or no delay in episodes {wrong}")
+    elif set(count.values()) != {SWEEP_EPISODES}:
+        bad.append(f"episodes per extra delay [ms]: {count}, expected {SWEEP_EPISODES} each")
     with open(run / "step_timing.csv", newline="") as f:
-        for r in csv.DictReader(f):
-            e, d, p = int(r["episode"]), load.number(r["delay_ms"]), load.number(r["period_ms"])
-            seen.add(e)
-            if d is None or abs(d - BASE_MS - order[(e - 1) % 3]) > 0.02:
-                wrong.add(e)
-            if p is not None:
-                period.append(p)
-    if wrong or seen != set(range(1, load.EPISODES + 1)):
-        bad.append(f"wrong or no delay in episodes "
-                   f"{sorted(wrong | (set(range(1, load.EPISODES + 1)) - seen))}")
+        period = [p for p in (load.number(r["period_ms"]) for r in csv.DictReader(f)) if p is not None]
     if not period or max(abs(x - 1000 / load.HZ) for x in period) > 0.001:
         bad.append("the period was not constant")
     return bad
@@ -160,9 +168,10 @@ def sweep_summary(todo: list[tuple[str, int]]) -> int:
         n_bad += bool(bad)
         if bad:
             continue
+        delays = sweep_delays(run)
         with open(run / "metrics.csv", newline="") as f:
             for r in csv.DictReader(f):
-                rows[sweep_order(seed)[(int(r["episode"]) - 1) % 3]].append(r)
+                rows[delays[int(r["episode"])]].append(r)
     if any(rows.values()):
         print(f"\n{'extra ms':>9s}{'episodes':>10s}{'balanced %':>12s}{'upright %':>11s}"
               f"{'RMS deg':>9s}{'effort':>8s}")
