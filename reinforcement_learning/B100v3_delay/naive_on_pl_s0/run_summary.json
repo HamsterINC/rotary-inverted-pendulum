@@ -1,0 +1,9 @@
+{
+  "inference": "pl",
+  "weight_sync": "continuous",
+  "episodes": 22,
+  "real_transitions": 17600,
+  "grad_steps_total": 540,
+  "grad_per_transition": 0.03068181818181818,
+  "rig_minutes": 4.114836022399999
+}
