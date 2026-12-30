@@ -68,6 +68,7 @@ REG_PS_ACCEL      = 0x1_001C     # [15:0] action Q.9 while the policy is off; wr
 REG_SAC_SEED      = 0x1_0030     # SAC noise LFSR seed (non-zero write reseeds)
 REG_SAC_DIAG0     = 0x1_0034     # [15:0] mean, [31:16] log_std (Q.9)
 REG_SAC_DIAG1     = 0x1_0038     # [15:0] eps (Q3.12), [31:16] u (Q.9)
+REG_ACTION_DELAY  = 0x1_003C     # [19:0] extra delay of every policy action [clock cycles], 0 = off
 LOG_BASE          = 0x1_8000
 
 CTRL_ENGAGE     = 0x1
@@ -144,7 +145,8 @@ class StepRecord:
     # loop-timing cycle stamps (16-word log records; None on older bitstreams)
     sample_cyc: int | None = None   # sample in the newest observation frame (state_done)
     infer_cyc: int | None = None    # inference start (inputs frozen)
-    action_cyc: int | None = None   # action ready for the step generator
+    action_cyc: int | None = None   # action given to the step generator (after any extra delay)
+    extra_delay_cyc: int = 0        # constant delay the PL added (set_action_delay)
 
     @property
     def obs_age_cyc(self) -> int | None:
@@ -155,10 +157,10 @@ class StepRecord:
 
     @property
     def compute_cyc(self) -> int | None:
-        """Inference start -> action (network + SAC head)."""
+        """Inference start -> action (network + SAC head), without the extra delay."""
         if self.infer_cyc is None:
             return None
-        return (self.action_cyc - self.infer_cyc) & 0xFFFFFFFF
+        return (self.action_cyc - self.infer_cyc - self.extra_delay_cyc) & 0xFFFFFFFF
 
     @property
     def delay_cyc(self) -> int | None:
@@ -191,6 +193,7 @@ class StepRecord:
             sample_cyc=int(w[8]) if len(w) > 10 else None,
             infer_cyc=int(w[9]) if len(w) > 10 else None,
             action_cyc=int(w[10]) if len(w) > 10 else None,
+            extra_delay_cyc=int(w[11]) if len(w) > 11 else 0,
         )
 
 
@@ -249,6 +252,7 @@ class FpgaDeployClient:
         self._explore = False            # kept across engage / policy changes
         # Take control with the motor off; from here on SW1 is only the arm switch.
         self._write_ctrl(CTRL_PS_CONTROL)
+        self.set_action_delay(0.0)       # a PL that was not programmed again keeps the old one
         if reused:
             self.tare_pendulum()         # a flash zeroes the encoders here; do the same
 
@@ -363,6 +367,20 @@ class FpgaDeployClient:
         with self._lock:
             self._explore = bool(on)
             self._write_ctrl(self._ctrl)
+
+    def set_action_delay(self, delay_ms: float) -> None:
+        """Apply every policy action delay_ms later than it is ready (0 = off).
+        The delay is constant, so the period does not change. Must be shorter
+        than one period. Needs a bitstream with the ACTION_DELAY register."""
+        cycles = int(round(delay_ms * 1e-3 * PL_CLOCK_HZ))
+        period = PL_CLOCK_HZ / self.weights.config.control_freq_hz
+        if not 0 <= cycles < min(period, 1 << 20):
+            raise ValueError(f"extra delay of {delay_ms:g} ms does not fit in one control period "
+                             f"({1e3 * period / PL_CLOCK_HZ:g} ms)")
+        self.mmio.write(REG_ACTION_DELAY, cycles)
+        if self.mmio.read(REG_ACTION_DELAY) != cycles:
+            raise RuntimeError("this bitstream cannot delay actions; use "
+                               "FPGA_DEPLOYMENT_100HERTZ_DELAY.xsa")
 
     def set_noise_seed(self, seed: int) -> None:
         """Reseed the PL noise generator (e.g. per episode, for reproducible

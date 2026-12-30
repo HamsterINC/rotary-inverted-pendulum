@@ -693,10 +693,12 @@ def main(argv: list[str] | None = None) -> int:
                         "Default is stochastic, matching SAC training-time "
                         "behaviour and what the policy was optimised for.")
     p.add_argument("--extra-delay-ms", type=float, default=0.0,
-                   help="[cpu only] artificial extra transport delay on every motor "
+                   help="[cpu, pl] artificial extra transport delay on every motor "
                         "command (experiments: how much delay a policy tolerates). "
                         "Whole control periods are queued, the rest is a sleep; use "
-                        "multiples of the period to keep the loop timing intact.")
+                        "multiples of the period to keep the loop timing intact. "
+                        "pl: held in hardware, shorter than one period, loop timing "
+                        "unchanged; needs FPGA_DEPLOYMENT_100HERTZ_DELAY.xsa.")
     p.add_argument("--dt-jitter-frac", type=float, default=0.05,
                    help="[cpu, baremetal] control-rate jitter (DR on dt). Each tick interval "
                         "is multiplied by uniform(1-frac, 1+frac). Default 0.05 "
@@ -861,8 +863,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     use_pl = args.inference == "pl"
     use_rpu = args.inference == "baremetal"
-    if args.extra_delay_ms and args.inference != "cpu":
-        p.error("--extra-delay-ms only works with --inference cpu")
+    if args.extra_delay_ms and args.inference not in ("cpu", "pl"):
+        p.error("--extra-delay-ms only works with --inference cpu or pl")
     if args.extra_delay_ms < 0:
         p.error("--extra-delay-ms must be >= 0")
     if use_pl and args.numerics == "float":
@@ -998,7 +1000,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.bitstream:
             env_overrides["bitstream_path"] = args.bitstream
         env = FpgaDeployEnv.from_config(cfg, **env_overrides)
-        _ = env.client      # open the overlay here (checks the bitstream), not in the rig thread
+        client = env.client      # open the overlay here (checks the bitstream), not in the rig thread
+        if args.extra_delay_ms:
+            client.set_action_delay(args.extra_delay_ms)
+            print(f"EXTRA DELAY: the PL applies every action {args.extra_delay_ms:g} ms late")
     elif use_rpu:
         from Deploy.FPGA.FPGA_rpu_env import RpuRotaryInvertedPendulumEnv
         if args.no_sample_sync:
