@@ -551,6 +551,8 @@ def _pl_rig_worker(env, sync: PolicySync, latest: LatestWeights | None,
                     print("  [warn] learner did not provide weights in time; "
                           "reusing the previous ones")
                     return
+                if "extra_delay_ms" in meta:          # the policy is not running yet
+                    env.client.set_action_delay(meta["extra_delay_ms"])
                 t0 = time.monotonic()
                 st = env.client.load_weights(words)
                 info.update(upload_s=time.monotonic() - t0, weight_bank=st.active_bank,
@@ -699,6 +701,10 @@ def main(argv: list[str] | None = None) -> int:
                         "multiples of the period to keep the loop timing intact. "
                         "pl: held in hardware, shorter than one period, loop timing "
                         "unchanged; needs FPGA_DEPLOYMENT_100HERTZ_DELAY.xsa.")
+    p.add_argument("--extra-delay-idle-ms", type=float, default=None,
+                   help="[pl only] extra delay in episodes without training (see "
+                        "--eval-learner alternate); --extra-delay-ms then only applies "
+                        "to the others. Default: the same delay in every episode.")
     p.add_argument("--dt-jitter-frac", type=float, default=0.05,
                    help="[cpu, baremetal] control-rate jitter (DR on dt). Each tick interval "
                         "is multiplied by uniform(1-frac, 1+frac). Default 0.05 "
@@ -867,6 +873,8 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--extra-delay-ms only works with --inference cpu or pl")
     if args.extra_delay_ms < 0:
         p.error("--extra-delay-ms must be >= 0")
+    if args.extra_delay_idle_ms is not None and args.inference != "pl":
+        p.error("--extra-delay-idle-ms only works with --inference pl")
     if use_pl and args.numerics == "float":
         print("ERROR: --inference pl always runs the PL's fixed point; --numerics float "
               "is for cpu / baremetal", file=sys.stderr)
@@ -1001,9 +1009,12 @@ def main(argv: list[str] | None = None) -> int:
             env_overrides["bitstream_path"] = args.bitstream
         env = FpgaDeployEnv.from_config(cfg, **env_overrides)
         client = env.client      # open the overlay here (checks the bitstream), not in the rig thread
-        if args.extra_delay_ms:
-            client.set_action_delay(args.extra_delay_ms)
-            print(f"EXTRA DELAY: the PL applies every action {args.extra_delay_ms:g} ms late")
+        if args.extra_delay_ms or args.extra_delay_idle_ms:
+            for ms in (args.extra_delay_idle_ms or 0.0, args.extra_delay_ms):   # both must be possible
+                client.set_action_delay(ms)
+            print(f"EXTRA DELAY: the PL applies every action {args.extra_delay_ms:g} ms late"
+                  + ("" if args.extra_delay_idle_ms is None else
+                     f", {args.extra_delay_idle_ms:g} ms in episodes without training"))
     elif use_rpu:
         from Deploy.FPGA.FPGA_rpu_env import RpuRotaryInvertedPendulumEnv
         if args.no_sample_sync:
@@ -1062,6 +1073,7 @@ def main(argv: list[str] | None = None) -> int:
                    "deterministic": bool(args.deterministic) if not use_pl else True,
                    "dt_jitter_frac": args.dt_jitter_frac if not use_pl else None,
                    "extra_delay_ms": args.extra_delay_ms,
+                   "extra_delay_idle_ms": args.extra_delay_idle_ms,
                    "gradient_steps": args.gradient_steps,
                    "max_grad_per_transition": args.max_grad_per_transition,
                    "learning_rate": args.learning_rate,
@@ -1563,6 +1575,9 @@ def main(argv: list[str] | None = None) -> int:
                     args.eval_learner == "idle"
                     or (args.eval_learner == "alternate"
                         and (ep_next // args.eval_every) % 2 == 1))
+                if use_pl and args.extra_delay_idle_ms is not None:
+                    meta["extra_delay_ms"] = (args.extra_delay_idle_ms if learner_idle
+                                              else args.extra_delay_ms)
                 calls_running = 0
                 episode_running, running_ep = True, ep_next
                 updates_ep, last_update_grad = 0, -1
