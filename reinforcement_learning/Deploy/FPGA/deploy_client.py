@@ -68,7 +68,7 @@ REG_PS_ACCEL      = 0x1_001C     # [15:0] action Q.9 while the policy is off; wr
 REG_SAC_SEED      = 0x1_0030     # SAC noise LFSR seed (non-zero write reseeds)
 REG_SAC_DIAG0     = 0x1_0034     # [15:0] mean, [31:16] log_std (Q.9)
 REG_SAC_DIAG1     = 0x1_0038     # [15:0] eps (Q3.12), [31:16] u (Q.9)
-REG_ACTION_DELAY  = 0x1_003C     # [19:0] extra delay of every policy action [clock cycles], 0 = off
+REG_ACTION_DELAY  = 0x1_003C     # [21:0] extra delay of every policy action [clock cycles], 0 = off
 LOG_BASE          = 0x1_8000
 
 CTRL_ENGAGE     = 0x1
@@ -370,13 +370,21 @@ class FpgaDeployClient:
 
     def set_action_delay(self, delay_ms: float) -> None:
         """Apply every policy action delay_ms later than it is ready (0 = off).
-        The delay is constant, so the period does not change. Must be shorter
-        than one period. Needs a bitstream with the ACTION_DELAY register."""
+        The delay is constant, so the period does not change. Call it while the policy
+        is off. Needs a bitstream with the ACTION_DELAY register; a delay of one period
+        or more (up to three) needs the one with a queue."""
         cycles = int(round(delay_ms * 1e-3 * PL_CLOCK_HZ))
         period = PL_CLOCK_HZ / self.weights.config.control_freq_hz
-        if not 0 <= cycles < min(period, 1 << 20):
-            raise ValueError(f"extra delay of {delay_ms:g} ms does not fit in one control period "
-                             f"({1e3 * period / PL_CLOCK_HZ:g} ms)")
+        if not 0 <= cycles <= min(3 * period, (1 << 22) - 1):
+            raise ValueError(f"extra delay of {delay_ms:g} ms is longer than three control periods "
+                             f"of {1e3 * period / PL_CLOCK_HZ:g} ms")
+        if cycles >= period:                # the first version has 20 bits and one waiting action
+            self.mmio.write(REG_ACTION_DELAY, 1 << 21)
+            queue = self.mmio.read(REG_ACTION_DELAY) == 1 << 21
+            self.mmio.write(REG_ACTION_DELAY, 0)
+            if not queue:
+                raise RuntimeError(f"this bitstream cannot delay actions by {delay_ms:g} ms; use "
+                                   "FPGA_DEPLOYMENT_100HERTZ_DELAY_QUEUE.xsa")
         self.mmio.write(REG_ACTION_DELAY, cycles)
         if self.mmio.read(REG_ACTION_DELAY) != cycles:
             raise RuntimeError("this bitstream cannot delay actions; use "

@@ -699,12 +699,16 @@ def main(argv: list[str] | None = None) -> int:
                         "command (experiments: how much delay a policy tolerates). "
                         "Whole control periods are queued, the rest is a sleep; use "
                         "multiples of the period to keep the loop timing intact. "
-                        "pl: held in hardware, shorter than one period, loop timing "
-                        "unchanged; needs FPGA_DEPLOYMENT_100HERTZ_DELAY.xsa.")
+                        "pl: held in hardware, loop timing unchanged; needs "
+                        "FPGA_DEPLOYMENT_100HERTZ_DELAY.xsa, or ..._DELAY_QUEUE.xsa "
+                        "for one period or more.")
     p.add_argument("--extra-delay-idle-ms", type=float, default=None,
                    help="[pl only] extra delay in episodes without training (see "
                         "--eval-learner alternate); --extra-delay-ms then only applies "
                         "to the others. Default: the same delay in every episode.")
+    p.add_argument("--extra-delay-cycle-ms", default=None,
+                   help="[pl only] comma-separated extra delays, one per episode, repeated "
+                        "(\"5,10,20\": episode 1 has 5 ms, 2 has 10, 3 has 20, 4 has 5, ...).")
     p.add_argument("--dt-jitter-frac", type=float, default=0.05,
                    help="[cpu, baremetal] control-rate jitter (DR on dt). Each tick interval "
                         "is multiplied by uniform(1-frac, 1+frac). Default 0.05 "
@@ -875,6 +879,15 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--extra-delay-ms must be >= 0")
     if args.extra_delay_idle_ms is not None and args.inference != "pl":
         p.error("--extra-delay-idle-ms only works with --inference pl")
+    if args.extra_delay_cycle_ms is not None:
+        if args.inference != "pl":
+            p.error("--extra-delay-cycle-ms only works with --inference pl")
+        if args.extra_delay_ms or args.extra_delay_idle_ms is not None:
+            p.error("--extra-delay-cycle-ms replaces --extra-delay-ms and --extra-delay-idle-ms")
+        try:
+            args.extra_delay_cycle_ms = [float(x) for x in args.extra_delay_cycle_ms.split(",")]
+        except ValueError:
+            p.error("--extra-delay-cycle-ms: numbers separated by commas, e.g. 5,10,20")
     if use_pl and args.numerics == "float":
         print("ERROR: --inference pl always runs the PL's fixed point; --numerics float "
               "is for cpu / baremetal", file=sys.stderr)
@@ -1009,7 +1022,12 @@ def main(argv: list[str] | None = None) -> int:
             env_overrides["bitstream_path"] = args.bitstream
         env = FpgaDeployEnv.from_config(cfg, **env_overrides)
         client = env.client      # open the overlay here (checks the bitstream), not in the rig thread
-        if args.extra_delay_ms or args.extra_delay_idle_ms:
+        if args.extra_delay_cycle_ms:
+            for ms in args.extra_delay_cycle_ms:            # all must be possible
+                client.set_action_delay(ms)
+            print("EXTRA DELAY: the PL applies every action late, per episode in turn: "
+                  + ", ".join(f"{ms:g}" for ms in args.extra_delay_cycle_ms) + " ms")
+        elif args.extra_delay_ms or args.extra_delay_idle_ms:
             for ms in (args.extra_delay_idle_ms or 0.0, args.extra_delay_ms):   # both must be possible
                 client.set_action_delay(ms)
             print(f"EXTRA DELAY: the PL applies every action {args.extra_delay_ms:g} ms late"
@@ -1074,6 +1092,7 @@ def main(argv: list[str] | None = None) -> int:
                    "dt_jitter_frac": args.dt_jitter_frac if not use_pl else None,
                    "extra_delay_ms": args.extra_delay_ms,
                    "extra_delay_idle_ms": args.extra_delay_idle_ms,
+                   "extra_delay_cycle_ms": args.extra_delay_cycle_ms,
                    "gradient_steps": args.gradient_steps,
                    "max_grad_per_transition": args.max_grad_per_transition,
                    "learning_rate": args.learning_rate,
@@ -1578,6 +1597,9 @@ def main(argv: list[str] | None = None) -> int:
                 if use_pl and args.extra_delay_idle_ms is not None:
                     meta["extra_delay_ms"] = (args.extra_delay_idle_ms if learner_idle
                                               else args.extra_delay_ms)
+                if args.extra_delay_cycle_ms:
+                    cycle = args.extra_delay_cycle_ms
+                    meta["extra_delay_ms"] = cycle[(ep_next - 1) % len(cycle)]
                 calls_running = 0
                 episode_running, running_ep = True, ep_next
                 updates_ep, last_update_grad = 0, -1

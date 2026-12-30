@@ -24,6 +24,17 @@ On the board, in this folder:
     ... rig --seeds 0,1,2                      # a part of the policies
     ... rig --dry-run                          # only show the commands
 
+Longer delays: how much delay do the policies tolerate? One run per policy with extra
+delays of 5, 10 and 20 ms, 10 episodes each, changing every episode. The learner trains in
+all of them (this does not affect the timing of the PL). The order differs per seed.
+
+    python platform_delay_study.py sweep --seeds 0      # first run (~6 min)
+    python platform_delay_study.py sweep                # all 10 runs (~1 h), skips finished ones
+    python platform_delay_study.py sweep-check          # check and summarise
+
+This needs FPGA_DEPLOYMENT_100HERTZ_DELAY_QUEUE.xsa: with 10 ms or more, an action is still
+waiting when the next one is ready. Output: runs/B100v3_delay_sweep/naive_on_pl_sweep_s<seed>
+
 The order of the conditions rotates per seed. Every run is checked when it ends, including
 the measured delay and period. Ctrl-C ends the current run cleanly; start again to
 continue. No R5 firmware needed. STAY AT THE RIG: every run starts moving the pendulum
@@ -35,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import itertools
 import sys
 
 import platform_naive_study as load
@@ -86,10 +98,102 @@ def check(condition: str, seed: int) -> list[str]:
 load.command, load.check = command, check
 
 
+# ------------------------------------------------------------------ longer delays
+SWEEP_MS = (5.0, 10.0, 20.0)
+SWEEP_EPISODES = 10                              # per delay
+
+
+def sweep_order(seed: int) -> tuple[float, ...]:
+    """Extra delay of episodes 1, 2 and 3; the later episodes repeat this."""
+    orders = list(itertools.permutations(SWEEP_MS))
+    return orders[seed % len(orders)]
+
+
+def sweep_command(condition: str, seed: int) -> list[str]:
+    cmd = _command("pl", seed)
+    cmd[cmd.index("--run-name") + 1] = f"{load.GROUP}/{load.output(condition, seed).name}"
+    cmd[cmd.index("--eval-learner") + 1] = "train"
+    return cmd + ["--extra-delay-cycle-ms", ",".join(f"{x:g}" for x in sweep_order(seed))]
+
+
+def sweep_check(condition: str, seed: int) -> list[str]:
+    """Unchanged weights, no exploration, and the planned delay in every episode."""
+    import torch
+    run = load.output(condition, seed)
+    if not load.finished(run):
+        return [f"not all {load.EPISODES} episodes were run"]
+    bad = []
+    before = load.actor_weights(load.source("pl", seed) / "selected.zip")
+    after = load.actor_weights(run / "last.zip")
+    if not before or before.keys() != after.keys() or any(
+            not torch.equal(before[k], after[k]) for k in before):
+        bad.append("the weights of the policy changed")
+    with open(run / "metrics.csv", newline="") as f:
+        if any(r["mode"] != "eval" for r in csv.DictReader(f)):
+            bad.append("some episodes had exploration noise")
+    order, seen, wrong, period = sweep_order(seed), set(), set(), []
+    with open(run / "step_timing.csv", newline="") as f:
+        for r in csv.DictReader(f):
+            e, d, p = int(r["episode"]), load.number(r["delay_ms"]), load.number(r["period_ms"])
+            seen.add(e)
+            if d is None or abs(d - BASE_MS - order[(e - 1) % 3]) > 0.02:
+                wrong.add(e)
+            if p is not None:
+                period.append(p)
+    if wrong or seen != set(range(1, load.EPISODES + 1)):
+        bad.append(f"wrong or no delay in episodes "
+                   f"{sorted(wrong | (set(range(1, load.EPISODES + 1)) - seen))}")
+    if not period or max(abs(x - 1000 / load.HZ) for x in period) > 0.001:
+        bad.append("the period was not constant")
+    return bad
+
+
+def sweep_summary(todo: list[tuple[str, int]]) -> int:
+    rows: dict[float, list] = {x: [] for x in SWEEP_MS}
+    n_bad = 0
+    for condition, seed in todo:
+        run = load.output(condition, seed)
+        if not run.exists():
+            continue
+        bad = sweep_check(condition, seed)
+        print(f"  {run.name:26s} {'OK' if not bad else 'PROBLEM: ' + '; '.join(bad)}")
+        n_bad += bool(bad)
+        if bad:
+            continue
+        with open(run / "metrics.csv", newline="") as f:
+            for r in csv.DictReader(f):
+                rows[sweep_order(seed)[(int(r["episode"]) - 1) % 3]].append(r)
+    if any(rows.values()):
+        print(f"\n{'extra ms':>9s}{'episodes':>10s}{'balanced %':>12s}{'upright %':>11s}"
+              f"{'RMS deg':>9s}{'effort':>8s}")
+    for ms, rs in rows.items():
+        def col(name: str) -> float:        # RMS and effort: balanced episodes only
+            v = [load.number(r[name]) for r in rs]
+            return load.mean([x for x in v if x is not None and x == x])
+        if rs:
+            print(f"{ms:9g}{len(rs):10d}{100 * load.mean([r['balanced'] == '1' for r in rs]):12.0f}"
+                  f"{100 * col('frac_upright'):11.1f}{col('theta_rms_deg'):9.2f}"
+                  f"{col('mean_abs_action_balanced'):8.3f}")
+    return 1 if n_bad else 0
+
+
+def sweep(a) -> int:
+    load.GROUP = "B100v3_delay_sweep"
+    load.EPISODES = len(SWEEP_MS) * SWEEP_EPISODES
+    load.PL_BITSTREAM = "Deploy/FPGA/FPGA_DEPLOYMENT_100HERTZ_DELAY_QUEUE.xsa"
+    load.command, load.check, load.summarise = sweep_command, sweep_check, sweep_summary
+    todo = [("pl_sweep", s) for s in a.seeds]
+    if a.stage == "sweep-check":
+        return sweep_summary(todo)
+    if not (load.HERE / load.PL_BITSTREAM).exists():
+        raise SystemExit(f"[rig] {load.PL_BITSTREAM} not found")
+    return load.rig(todo, a)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("stage", choices=("test", "rig", "check"))
+    p.add_argument("stage", choices=("test", "rig", "check", "sweep", "sweep-check"))
     p.add_argument("--seeds", type=lambda s: [int(x) for x in s.split(",")],
                    default=list(range(10)))
     p.add_argument("--conditions", type=lambda s: s.split(","), default=list(EXTRA_MS))
@@ -97,6 +201,8 @@ def main(argv=None) -> int:
     p.add_argument("--keep-buffer", action="store_true",
                    help="keep the copy of the simulation buffer in every run folder")
     a = p.parse_args(argv)
+    if a.stage.startswith("sweep"):
+        return sweep(a)
     if set(a.conditions) - set(EXTRA_MS):
         p.error(f"--conditions: choose from {', '.join(EXTRA_MS)}")
     todo = ([("pl_as_linux", 0)] if a.stage == "test" else load.jobs(a.seeds, a.conditions))
